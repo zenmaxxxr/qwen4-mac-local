@@ -1,0 +1,546 @@
+{
+  "schema_version": "2.0.0",
+  "supersedes": "winning_base_profile.json (v1.0.0 hillclimb, 2026-12-21T18:50:00Z, deleted 2026-12-22). The exact paired speed bench (c=1/c=4) kept the v1 flags as the 48 GB / 36 GB standard default: they are this file's profile_36gb.standard_full_ram and profile_48gb.splash_flags (see paired_bench_v1_vs_v2_2026_12_21).",
+  "profile_name": "qwen4-35b-a3b-generic-base-v1-standard-plus-36gb-tight-2026-12-21",
+  "generated_at": "2026-12-22T01:30:00Z",
+  "share_safe": true,
+  "compliance": {
+    "base_weights_only": true,
+    "zero_private_finetuning": true,
+    "zero_held_out_review_leakage": true,
+    "local_cost_usd": 0.0
+  },
+  "hardware_measured": {
+    "host": "Mac mini Apple M5 Pro (15-core CPU, 16-core GPU family 10, 48 GB unified memory)",
+    "runtime": "Splash 1.9.1",
+    "base_model_hf": "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
+    "draft_model_hf": "incoai/Qwen4-35B-A3B-DFlash2",
+    "opt_in_lora_hf": "harness-hub/Qwen4-35B-A3B-omp-adapted-xhigh-preview"
+  },
+  "paired_bench_v1_vs_v2_2026_12_21": {
+    "verdict": "V2_FAILS_RULE",
+    "decision_rule": "Decision rule: if candidate v2 flags are not faster at c=4 or are slower at c=1 by more than run-to-run spread, keep v1 as the standard default and ship only 36gb-tight.",
+    "method": "Every arm ran the exact shipped config.toml [models.qwen4_35b] flags. v1 (39dad07): --ple-file-cache auto --decode-gap 150, default --verify-rows auto. v2 (e3d1842): --ple-file-cache on --verify-rows all --decode-gap 5000. Arm C bonus: v2 with --decode-gap 500. Strictly alternating 3 rounds (9 server boots), each boot with a fresh empty --cache-dir on the same APFS volume with the shipped 16 GiB SSD persistent-cache path active, then deleted on stop: zero cross-run cache contamination. Identical prompt payloads and fixed output budgets; peak_phys sampled every 1.5s via proc_pid_rusage. Apple M5 Pro 48 GB, Splash 1.9.1, Thermal Nominal, +0.0 MB swap on all 9 paired runs.",
+    "measurements": {
+      "c1_growing_16k_to_56k": {
+        "wall_s": {"v1": 34.27, "v2": 37.16, "delta_pct": 8.4, "note": "+2.89s = 2.02x v1's 1.43s run spread (rule: slower at c=1 by more than the spread)"},
+        "ttft_med_s": {"v1": 4.458, "v2": 4.999, "delta_pct": 12.1, "ranges_overlap": false},
+        "ttft_cold_s": {"v1": 4.828, "v2": 5.333, "delta_pct": 10.5, "ranges_overlap": false},
+        "cold_prefill_tps": {"v1": 3093.5, "v2": 2800.4, "delta_pct": -9.5, "ranges_overlap": false},
+        "decode_med_tps": {"v1": 126.2, "v2": 117.1, "delta_pct": -7.2, "ranges_overlap": false},
+        "swap_delta_mb": {"v1": 0.0, "v2": 0.0}
+      },
+      "c1_probe_8k": {
+        "wall_s": {"v1": 11.414, "v2": 12.31, "delta_pct": 7.9},
+        "cold_ttft_s": {"v1": 2.328, "v2": 2.434, "delta_pct": 4.6},
+        "warm_ttft_s": {"v1": 0.052, "v2": 0.058, "delta_pct": 11.5, "ranges_overlap": false},
+        "cold_prefill_tps": {"v1": 3106.4, "v2": 2971.3, "delta_pct": -4.3},
+        "decode_med_tps": {"v1": 114.1, "v2": 104.3, "delta_pct": -8.6},
+        "swap_delta_mb": {"v1": 0.0, "v2": 0.0}
+      },
+      "c4_growing_222k": {
+        "wall_s": {"v1": 127.28, "v2": 110.59, "delta_pct": -13.1, "note": "v2 wins the growing wall"},
+        "ttft_med_s": {"v1": 19.234, "v2": 9.572, "delta_pct": -50.2},
+        "ttft_max_s": {"v1": 36.52, "v2": 19.07, "delta_pct": -47.8},
+        "per_lane_decode_med_tps": {"v1": 40.8, "v2": 29.4, "delta_pct": -27.9, "note": "part of the full v2 flag set cost (--verify-rows all + --decode-gap 5000 + --ple-file-cache on); no single flag was isolated in the paired run"},
+        "per_lane_decode_min_tps": {"v1": 30.3, "v2": 23.6, "delta_pct": -22.1},
+        "wall_agg_tps": {"v1": 64.4, "v2": 74.1, "delta_pct": 15.1},
+        "swap_delta_mb": {"v1": 0.0, "v2": 0.0}
+      },
+      "c4_burst_8k9": {
+        "wall_s": {"v1": 10.59, "v2": 11.55, "delta_pct": 9.1, "note": "v2 slower on wall"},
+        "ttft_med_s": {"v1": 1.608, "v2": 1.3, "delta_pct": -19.2},
+        "ttft_max_s": {"v1": 2.567, "v2": 2.124, "delta_pct": -17.3},
+        "per_lane_decode_med_tps": {"v1": 61.1, "v2": 54.0, "delta_pct": -11.6},
+        "wall_agg_tps": {"v1": 193.4, "v2": 177.3, "delta_pct": -8.3},
+        "true_overlap_agg_tps": {"v1": 203.6, "v2": 186.9, "delta_pct": -8.2}
+      },
+      "six_task_suite": {
+        "v1_passed": "5/6 (83.3%)",
+        "v2_exact_passed": "4/6 (66.7%)",
+        "v2_failures": "go-cache-race (compile error in model edit), go-mpmc-ring-backpressure (hidden cancel tests failed)",
+        "v2_total_wall_s": 639.87,
+        "v2_mean_decode_tps": 210.9,
+        "note": "Not a paired comparison: v2's 4/6 is one fresh run against v1's earlier baseline of 5/6. temp=1.0 single runs are stochastic, but this confirms the full v2 flag set (--verify-rows all + --decode-gap 5000 + --ple-file-cache on) does not reliably offset its real c=1 and c=4 per-lane speed penalty. The earlier 6/6 for --verify-rows all was one initial run."
+      }
+    },
+    "arm_c_note": "Arm C (--verify-rows all --decode-gap 500) beat v2 (gap 5000) at c=4 growing on wall (109.15s vs 110.59s), max TTFT (17.98s vs 19.07s) and per-lane decode (35.2 vs 29.4 t/s, +19.7%), yet still carried the full c=1 regression (36.37s wall, 2,760.5 t/s prefill, 117.2 t/s decode). Arm C differs from v1 by three flags (ple on, verify all, gap 500) and from v2 only by the gap, so the paired run isolated no single flag: attribute the regression to the full v2 flag set (--verify-rows all + --decode-gap 5000 + --ple-file-cache on). Arm C's partial c=4 recovery suggests --decode-gap 5000 contributes to the per-lane decode cost, while the c=1 regression it still carried points at --ple-file-cache on + --verify-rows all.",
+    "kept_from_v2": [
+      "36gb-tight work-laptop mode: --expert-memory auto --expert-file-cache on --max-memory 20G --decode-gap 5000, concurrency 4, --verify-rows auto while experts stream. Measured on a 48 GB Mac with --max-memory 20G: 18.59-19.27 GiB used, 12/12 at 230K; on a 36 GB Mac that leaves ~16.7 GiB for macOS and all apps (calculated, not tested on a 36 GB Mac).",
+      "omp task.capEffortAtParent: false written by the installer (unblocks low-effort parent sessions from dispatching high/xhigh workers)",
+      "the invalid idleThresholdTokens 600000 stays out of the rendered omp config (600000 sits past the 524288-token context window)",
+      "strict profile validators, regression tests and the honest 48GB-measured/36GB-calculated wording"
+    ],
+    "rolled_back_to_v1": [
+      "--verify-rows all -> Splash default auto (48gb and 36gb standard)",
+      "--decode-gap 5000 -> 150 (48gb standard; the 36gb standard passes no --decode-gap, Splash default)",
+      "--ple-file-cache on -> auto (48gb standard; the 36gb profiles keep on, where Splash's auto turns it off)"
+    ],
+    "future_follow_up": "If the c=4 long-context TTFT/wall win is still wanted without any c=1 regression, test v1 + --decode-gap 500 alone (keeping --ple-file-cache auto and --verify-rows auto) in its own paired bench before shipping."
+  },
+  "rejected_hypotheses": [
+    {
+      "candidate": "Switch engine to oMLX v0.8.8 (affine8 QSA + PR #6491 + Multi-LoRA PR #6361)",
+      "reason": "Splash 1.9.1 beat oMLX 0.8.8 on EVERY measured axis: mixed 3-long+1-short wall 52.56s vs 86.40s (1.64x faster), decode 239.3 vs 91.9 t/s (2.60x faster), short TTFT 1.18s vs 26.87s (22.7x faster), AND -4.12 GiB lower peak OS phys (23.72 vs 27.84 GiB); growing c=4 wall 102.79s vs 180.92s (1.76x faster); 128K decode 119.8 vs 64.7 t/s (1.85x faster). Multi-LoRA PR #6361 had 2 blockers on oQ4e-mtp: VLMBatchedEngine is excluded from zero-reload switching (triggered 5.8-6.1s full model reload per switch) AND _LORA_CONFLICTS disables DFlash2 (66-71 t/s, ~3x slower)."
+    },
+    {
+      "candidate": "Replace oQ4e-mtp with Jundot/Qwen4-35B-A3B-oQ4h-mtp (-30% static Code KL trellis)",
+      "reason": "Lost to oQ4e-mtp on EVERY metric under identical --verify-rows all flags: 4/6 (66.7%) vs 6/6 (100.0%) on 6-task suite; -26% to -36% slower prefill (1,922-2,192 vs 2,715-3,238 t/s, missing M5 INT8 affine fast path); -18% to -26% slower coding decode (167.8 / 165.2 vs 204.9 / 223.3 t/s); 250K 12/12 pass took +52.5% longer (242.7s vs 159.2s) and +0.55 GiB RAM (24.97 vs 24.42 GiB); blocks LoRA adapters until Splash #1323. (The 6/6 here was one initial run; a later fresh single re-run of oQ4e with the exact v2 flags scored 4/6 - one run, not a paired round; see paired_bench_v1_vs_v2_2026_12_21.)"
+    },
+    {
+      "candidate": "Enable --loop-adapter sliderforthewin/Looped-Qwen4-35B-A3B:mlx/default_t3 (24.4 MB MIT)",
+      "reason": "Failed multi-turn agentic coding eval (4 hard tasks + 32K KV probe): dropped accuracy to 2/4 (50%) vs Base all 4/4 (100%) / Base auto 3/4 (75%); zero <think> token reduction (25,752 vs Base auto 24,722 = +4.2%); 2.19x slower wall (937.3s vs 428.6s); -47% prefill (1,571.5 t/s @ 32K); -36% coding decode (136.2 vs 213.8 t/s); exact 1.80x KV RAM cost (155.25 vs 86.25 MiB per 256-page extent, 621 MB @ 28.8K tok)."
+    }
+  ],
+  "profile_36gb": {
+    "target_hardware": "36 GB Apple Silicon work laptop (M3 Pro / M4 Pro 36 GB, full 4-bit quality, >=250K context, 100% generic)",
+    "model": "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
+    "draft_model": "incoai/Qwen4-35B-A3B-DFlash2",
+    "lora": null,
+    "standard_full_ram": {
+      "when_to_use": "When 24.5-26.0 GiB is available for Splash (proven v1 standard flags, max speed; leaves ~11.6 GiB free at 224K ctx)",
+      "splash_flags": [
+        "splash",
+        "serve",
+        "--model",
+        "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
+        "--draft-model",
+        "incoai/Qwen4-35B-A3B-DFlash2",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "8000",
+        "--no-webui",
+        "--language-only",
+        "--max-context",
+        "262144",
+        "--kv-format",
+        "int8",
+        "--activations",
+        "auto",
+        "--ple-file-cache",
+        "on",
+        "--max-memory",
+        "25G",
+        "--max-cache-disk",
+        "12G",
+        "--persistent-cache",
+        "--strict-thinking",
+        "auto",
+        "--max-concurrent-requests",
+        "1",
+        "--sampling-default",
+        "temperature=1.0",
+        "--sampling-default",
+        "top_p=0.95",
+        "--sampling-default",
+        "top_k=20"
+      ]
+    },
+    "tight_work_laptop_under20g": {
+      "when_to_use": "RECOMMENDED FOR BUSY 36 GB WORK LAPTOPS (Chrome + Slack + Zoom + Docker + IDE open): keeps FULL 4-bit oQ4e-mtp strictly under 20 GiB Metal with full 256K context. Measured on a 48 GB Mac with --max-memory 20G: 18.59-19.27 GiB used, 12/12 at 230K; on a 36 GB Mac that leaves ~16.7 GiB for macOS and all apps (calculated, not tested on a 36 GB Mac)",
+      "splash_flags": [
+        "splash",
+        "serve",
+        "--model",
+        "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
+        "--draft-model",
+        "incoai/Qwen4-35B-A3B-DFlash2",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "8000",
+        "--no-webui",
+        "--language-only",
+        "--max-context",
+        "262144",
+        "--kv-format",
+        "int8",
+        "--activations",
+        "auto",
+        "--ple-file-cache",
+        "on",
+        "--expert-memory",
+        "auto",
+        "--expert-file-cache",
+        "on",
+        "--max-memory",
+        "20G",
+        "--max-cache-disk",
+        "12G",
+        "--persistent-cache",
+        "--strict-thinking",
+        "auto",
+        "--max-concurrent-requests",
+        "4",
+        "--decode-gap",
+        "5000",
+        "--sampling-default",
+        "temperature=1.0",
+        "--sampling-default",
+        "top_p=0.95",
+        "--sampling-default",
+        "top_k=20"
+      ],
+      "memory_floor_note": "Do NOT pass fixed --expert-memory 15G with --max-memory 20G (fixed runtime reserves + 15G = 20.214 GiB, +219 MiB over 20.000 GiB budget) or --expert-memory 14G (clamps max_context to 152,849). --expert-memory auto maximizes resident experts dynamically while preserving full 262,144 context strictly inside 20.0 GiB! For slightly higher resident experts with 14+ GiB free, use --expert-memory 15G --max-memory 22G (21.04 GiB peak Metal, 21.33 GiB active 64K phys, 12/12 PASS at 236K).",
+      "verify_rows_note": "Keep default --verify-rows auto when streaming experts so Splash's streamed-expert cycle cost line optimizes draft verify width automatically.",
+      "measured_telemetry": {
+        "boot_s": 7.23,
+        "idle_metal_gib": 17.508,
+        "idle_phys_gib": 18.591,
+        "idle_wired_gib": 17.603,
+        "active_64k_phys_gib": 19.273,
+        "active_64k_metal_peak_gib": 18.174,
+        "headroom_36gb_at_64k_phys_gib": 16.727,
+        "headroom_36gb_at_230k_metal_gib": 16.96,
+        "estimated_peak_230k_phys_gib": 20.14,
+        "8k_cold_prefill_tps": 2774.1,
+        "8k_warm_decode_tps": 136.8,
+        "64k_cold_prefill_tps": 2614.7,
+        "64k_warm_ttft_s": 0.82,
+        "c1_growing_med_decode_tps": 109.6,
+        "c4_growing_114k_agg_decode_tps": 166.1,
+        "c4_growing_per_lane_med_tps": 38.6,
+        "c4_peak_metal_gib": 19.04,
+        "real_230k_coding_py_kv_paged_radix": {
+          "passed": true,
+          "hidden_tests": "12/12",
+          "wall_s": 230.39,
+          "turns": 14,
+          "turn1_prompt_tokens": 208562,
+          "max_prompt_tokens": 229883,
+          "turn1_prefill_tps": 2643.9,
+          "followup_avg_cache_hit_pct": 99.4,
+          "followup_avg_ttft_s": 0.758,
+          "avg_decode_tps": 148.8,
+          "peak_metal_gib": 19.04,
+          "swap_delta_mb": 0.0
+        },
+        "m3_pro_150gbs_projection_note": "On M3 Pro (150 GB/s vs M5 Pro ~273 GB/s), expect ~55% of M5 Pro speed (~75-85 t/s decode, ~1,450-1,525 t/s prefill) with identical 18.6-20.1 GiB physical footprint and 16+ GiB desktop headroom."
+      }
+    },
+    "retired_fallbacks": [
+      "Jundot/Qwen4-35B-A3B-oQ3h-mtp (retired: failed 1/4 = 25% on hard 16-turn systems coding and fully obsoleted by tight_work_laptop_under20g full 4-bit streamed experts)."
+    ],
+    "omp_local_yml": {
+      "modelRoles": {
+        "default": "local/splash_35b:low",
+        "task": "local/splash_35b:high",
+        "smol": "local/splash_35b:low",
+        "tiny": "local/splash_35b:low",
+        "slow": "local/splash_35b:high",
+        "plan": "local/splash_35b:high",
+        "commit": "local/splash_35b:low",
+        "advisor": "local/splash_35b:high"
+      },
+      "defaultThinkingLevel": "low",
+      "temperature": 1.0,
+      "topP": 0.95,
+      "topK": 20,
+      "presencePenalty": 0.0,
+      "contextWindow": 262144,
+      "maxTokens": 32768,
+      "compat": {
+        "supportsReasoningEffort": true,
+        "replayReasoningContent": true,
+        "preserveThinking": true,
+        "canonicalSortToolSchemaKeys": true
+      },
+      "providers": {
+        "autoThinkingMaxEffort": "high",
+        "cacheWarming": "off",
+        "streamFirstEventTimeoutSeconds": 300,
+        "streamIdleTimeoutSeconds": 180,
+        "maxInFlightRequests": {
+          "local": 1
+        }
+      },
+      "task": {
+        "maxConcurrency": 1,
+        "maxEffort": "high",
+        "capEffortAtParent": false
+      },
+      "compaction": {
+        "asyncEnabled": false,
+        "thresholdTokens": 100000,
+        "thresholdTokensColdMissConservative": 64000,
+        "thresholdPercent": 80,
+        "keepRecentTokens": 20000
+      }
+    },
+    "measured_telemetry": {
+      "real_225k_coding_int8_auto": {
+        "task": "py-kv-paged-radix (12 hidden unit tests inside 208K-224K monorepo)",
+        "passed": true,
+        "hidden_tests": "12/12",
+        "wall_s": 159.17,
+        "turns": 8,
+        "turn1_prompt_tokens": 208244,
+        "max_prompt_tokens": 223548,
+        "turn1_ttft_s": 76.708,
+        "turn1_prefill_tps": 2714.8,
+        "followup_avg_cache_hit_pct": 100.0,
+        "followup_avg_ttft_s": 0.105,
+        "avg_decode_tps": 223.3,
+        "peak_metal_gib": 23.629,
+        "peak_phys_footprint_gib": 24.42,
+        "peak_wired_gib": 23.697,
+        "peak_rss_gib": 2.088,
+        "headroom_36gb_vs_phys_gib": 11.58,
+        "headroom_36gb_vs_metal_gib": 12.371,
+        "swap_delta_mb": 0.0,
+        "thermal_nominal": true
+      },
+      "real_225k_coding_nvfp4_bf16": {
+        "passed": true,
+        "hidden_tests": "12/12",
+        "wall_s": 221.61,
+        "turns": 14,
+        "turn1_prompt_tokens": 210235,
+        "max_prompt_tokens": 237284,
+        "turn1_ttft_s": 83.607,
+        "turn1_prefill_tps": 2514.6,
+        "followup_avg_cache_hit_pct": 99.9,
+        "followup_avg_ttft_s": 0.182,
+        "avg_decode_tps": 218.2,
+        "peak_metal_gib": 22.912,
+        "peak_phys_footprint_gib": 23.695,
+        "peak_wired_gib": 22.981,
+        "peak_rss_gib": 2.171,
+        "headroom_36gb_vs_phys_gib": 12.305,
+        "headroom_36gb_vs_metal_gib": 13.088,
+        "swap_delta_mb": 0.0,
+        "thermal_nominal": true
+      },
+      "ple_file_cache_on_gain_64k": {
+        "ple_on_decode_tps": 197.0,
+        "ple_off_decode_tps": 163.4,
+        "speedup_pct": 20.6,
+        "phys_delta_gib": 0.136
+      },
+      "effort_low_preserve_6task_suite": {
+        "passed": "5/6",
+        "pass_rate_pct": 83.3,
+        "total_wall_s": 576.7,
+        "total_completion_tokens": 58458,
+        "overall_cache_hit_pct": 95.5,
+        "repeated_tool_calls": 0,
+        "empty_reasoning_only_turns": 0
+      },
+      "m3_pro_150gbs_projection_note": "On M3 Pro (150 GB/s vs M5 Pro ~273 GB/s), expect ~55% of M5 Pro decode/prefill rates (~95-120 t/s decode, ~1,350-1,550 t/s prefill) with identical RAM footprint."
+    }
+  },
+  "profile_48gb": {
+    "target_hardware": "48 GB+ Apple Silicon Mac (M4 Pro / M5 Pro 48 GB+, 1-4 parallel coding interns or c=8 batch swarms, 512K ctx)",
+    "model": "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
+    "draft_model": "incoai/Qwen4-35B-A3B-DFlash2",
+    "lora": null,
+    "splash_flags": [
+      "splash",
+      "serve",
+      "--model",
+      "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
+      "--draft-model",
+      "incoai/Qwen4-35B-A3B-DFlash2",
+      "--host",
+      "127.0.0.1",
+      "--port",
+      "18096",
+      "--no-webui",
+      "--idle-release",
+      "off",
+      "--language-only",
+      "--max-context",
+      "524288",
+      "--kv-format",
+      "int8",
+      "--activations",
+      "auto",
+      "--ple-file-cache",
+      "auto",
+      "--max-memory",
+      "34G",
+      "--max-cache-disk",
+      "16G",
+      "--persistent-cache",
+      "--strict-thinking",
+      "auto",
+      "--max-concurrent-requests",
+      "4",
+      "--decode-gap",
+      "150",
+      "--sampling-default",
+      "temperature=1.0",
+      "--sampling-default",
+      "top_p=0.95",
+      "--sampling-default",
+      "top_k=20"
+    ],
+    "swarm_batch_overrides_c6_to_c8": {
+      "flag_overrides": [
+        "--max-context",
+        "262144",
+        "--max-concurrent-requests",
+        "8",
+        "--decode-gap",
+        "500"
+      ],
+      "compaction_threshold_tokens": 64000,
+      "rationale": "--decode-gap 500 cuts total batch wall time -10.8% (104.9s vs 117.6s at c=4) while --decode-gap 150 boosts interactive per-lane decode +27.1% (43.2 vs 34.0 t/s) during sibling prefills."
+    },
+    "gateway_config_overrides": {
+      "preserve_thinking": true,
+      "context_window": 524288,
+      "max_tokens": 65536,
+      "default_temperature": 1.0,
+      "default_top_p": 0.95,
+      "default_top_k": 20,
+      "note": "Flipping preserve_thinking from false to true (stopping sanitizer from stripping intra-turn reasoning_content) + enabling --persistent-cache + --kv-format int8 --activations auto --strict-thinking auto are the 4 highest-ROI zero-training gateway upgrades. The 2026-12-21 exact paired bench kept these v1 flags as the 48 GB default and rolled the wave2-turbo v2 flags back (see paired_bench_v1_vs_v2_2026_12_21)."
+    },
+    "omp_local_yml": {
+      "modelRoles": {
+        "default": "local/splash_35b:high",
+        "task": "local/splash_35b:high",
+        "smol": "local/splash_35b:low",
+        "tiny": "local/splash_35b:low",
+        "slow": "local/splash_35b:xhigh",
+        "plan": "local/splash_35b:xhigh",
+        "commit": "local/splash_35b:low",
+        "advisor": "local/splash_35b:xhigh"
+      },
+      "defaultThinkingLevel": "high",
+      "temperature": 1.0,
+      "topP": 0.95,
+      "topK": 20,
+      "presencePenalty": 0.0,
+      "contextWindow": 524288,
+      "maxTokens": 65536,
+      "compat": {
+        "supportsReasoningEffort": true,
+        "replayReasoningContent": true,
+        "preserveThinking": true,
+        "canonicalSortToolSchemaKeys": true
+      },
+      "providers": {
+        "autoThinkingMaxEffort": "high",
+        "cacheWarming": "off",
+        "streamFirstEventTimeoutSeconds": 300,
+        "streamIdleTimeoutSeconds": 180,
+        "maxInFlightRequests": {
+          "local": 4
+        }
+      },
+      "task": {
+        "agentModelOverrides": {
+          "task": "local/splash_35b:low"
+        },
+        "maxConcurrency": 3,
+        "maxEffort": "high",
+        "capEffortAtParent": false
+      },
+      "compaction": {
+        "asyncEnabled": false,
+        "thresholdTokens": 100000,
+        "thresholdPercent": 80,
+        "keepRecentTokens": 20000,
+        "v2RetainedMessageBudget": 64000,
+        "spotlightTargetTokens": 64000
+      }
+    },
+    "measured_telemetry": {
+      "effort_high_preserve_6task_suite": {
+        "passed": "5/6",
+        "pass_rate_pct": 83.3,
+        "total_wall_s": 598.9,
+        "total_completion_tokens": 93068,
+        "total_reasoning_tokens": 33858,
+        "overall_cache_hit_pct": 97.6,
+        "repeated_tool_calls": 0,
+        "empty_reasoning_only_turns": 0
+      },
+      "growing_multiturn_c1_vs_c4_gap150": {
+        "c1_16k_to_56k": {
+          "wall_s": 31.52,
+          "per_lane_decode_med_tps": 148.1,
+          "ttft_med_s": 4.39,
+          "phys_footprint_gib": 22.524,
+          "metal_peak_gib": 21.744,
+          "swap_delta_mb": 0.0
+        },
+        "c4_222k_aggregate_ctx": {
+          "wall_s": 117.55,
+          "aggregate_active_ctx_tokens": 222124,
+          "per_lane_decode_med_tps": 43.2,
+          "per_lane_decode_min_tps": 29.4,
+          "aggregate_decode_tps": 186.0,
+          "ttft_med_s": 15.51,
+          "phys_footprint_gib": 25.922,
+          "metal_peak_gib": 25.123,
+          "swap_delta_mb": 0.0,
+          "mem_free_pct": 33,
+          "thermal_nominal": true
+        }
+      },
+      "growing_multiturn_c4_gap500": {
+        "wall_s": 104.9,
+        "aggregate_active_ctx_tokens": 222122,
+        "per_lane_decode_med_tps": 34.0,
+        "per_lane_decode_min_tps": 26.6,
+        "aggregate_decode_tps": 144.4,
+        "ttft_med_s": 12.04,
+        "phys_footprint_gib": 25.911,
+        "metal_peak_gib": 25.125,
+        "swap_delta_mb": 0.0,
+        "mem_free_pct": 32,
+        "thermal_nominal": true
+      },
+      "compaction_sizing_int8_auto": {
+        "64k": {
+          "prompt_tokens": 57434,
+          "cold_ttft_s": 19.021,
+          "cold_prefill_tps": 3019.5,
+          "warm_ttft_s": 0.651,
+          "warm_cache_hit_pct": 96.8,
+          "warm_decode_tps": 176.1,
+          "phys_footprint_gib": 22.657,
+          "metal_peak_gib": 21.693,
+          "swap_delta_mb": 0.0
+        },
+        "100k": {
+          "prompt_tokens": 91416,
+          "cold_ttft_s": 32.31,
+          "cold_prefill_tps": 2829.3,
+          "warm_ttft_s": 0.72,
+          "warm_cache_hit_pct": 98.0,
+          "warm_decode_tps": 172.5,
+          "phys_footprint_gib": 22.807,
+          "metal_peak_gib": 22.03,
+          "swap_delta_mb": 0.0
+        },
+        "160k": {
+          "prompt_tokens": 148435,
+          "cold_ttft_s": 53.6,
+          "cold_prefill_tps": 2769.3,
+          "warm_ttft_s": 0.709,
+          "warm_cache_hit_pct": 98.7,
+          "warm_decode_tps": 168.4,
+          "phys_footprint_gib": 23.396,
+          "metal_peak_gib": 22.62,
+          "swap_delta_mb": 0.0
+        }
+      },
+      "mixed_3long_1short_vs_omlx088": {
+        "splash_wall_s": 52.56,
+        "omlx088_wall_s": 86.4,
+        "splash_sum_decode_tps": 239.3,
+        "omlx088_sum_decode_tps": 91.9,
+        "splash_short_ttft_s": 1.183,
+        "omlx088_short_ttft_s": 26.874,
+        "splash_peak_phys_gib": 23.715,
+        "omlx088_peak_phys_gib": 27.838,
+        "splash_128k_decode_tps": 119.8,
+        "omlx088_128k_decode_tps": 64.7
+      }
+    }
+  }
+}

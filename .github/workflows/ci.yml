@@ -1,0 +1,16 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  verify:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: bash -n scripts/setup-qwen4-local.sh
+      - run: python3 -c "import json; json.load(open('profiles/winning_base_profile.json'))"
+      - run: pip install pytest && pytest -q
