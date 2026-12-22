@@ -2528,9 +2528,10 @@ EOF
 }
 
 render_omp_extension() {
-  local efforts='"low", "medium", "high"'
+  # The chat template knows no "medium"; omp then sends the nearest one below.
+  local efforts='"low", "high"'
   if xhigh_allowed; then
-    efforts='"low", "medium", "high", "xhigh"'
+    efforts='"low", "high", "xhigh"'
   fi
   cat <<EOF
 // Portable omp extension for local Splash 1.9.1 (loopback 127.0.0.1:${PORT}).
@@ -2584,7 +2585,7 @@ export default function localSplash(omp: any) {
 					mode: "effort",
 					// xhigh only with max_tokens >= ${XHIGH_MIN_MAX_TOKENS} (this profile: ${MAX_TOKENS}).
 					efforts: [${efforts}],
-					requiresEffort: true,
+					requiresEffort: false,
 				},
 				// Served with --language-only: text input only.
 				input: ["text"],
@@ -2601,7 +2602,11 @@ export default function localSplash(omp: any) {
 					maxTokensField: "max_tokens",
 					sessionHeader: "session_id",
 					// Extra fields of every request body.
-					extraBody: { preserve_thinking: PRESERVE_THINKING },
+					extraBody: { preserve_thinking: PRESERVE_THINKING, top_k: ${TOP_K} },
+					// omp picks its Qwen format from the model id. That one drops the
+					// thinking level; this one sends reasoning_effort ("none" when off).
+					thinkingFormat: "openai",
+					reasoningDisableMode: "none-effort",
 				},
 			},
 		],
@@ -2806,6 +2811,8 @@ for arg in "\$@"; do
     flag="\${BASH_REMATCH[1]}"
     value="\${BASH_REMATCH[2]}"
   fi
+  level=""
+  case "\${flag}" in --model|-m) if [[ "\${value}" == *:* ]]; then level="\${value##*:}"; fi ;; esac
   case "\${flag}" in
     --model|-m|--models|--smol|--slow|--plan|--prewalk-into|--plan-yolo-into|--provider|--preset)
       if [[ "\${flag} \${value}" != "--provider ${OMP_PROVIDER}" && "\${value}" != "\${MODEL}"* || "\${value}" == *,* ]]; then
@@ -2814,6 +2821,13 @@ for arg in "\$@"; do
       fi
       ;;
     --mode) case "\${value}" in rpc|rpc-ui|acp) keep_stdin=1 ;; esac ;;
+    --thinking) level="\${value}" ;;
+  esac
+  case "\${level}" in
+    [Mm][Ee][Dd][Ii][Uu][Mm]|[Mm][Ii][Nn][Ii][Mm][Aa][Ll])
+      printf '[ERROR] This model has no thinking level "%s" (omp would run it as low). Use low or high.\n' "\${level}" >&2
+      exit 2
+      ;;
   esac
   flag="\${arg}"
 done
@@ -3457,6 +3471,9 @@ main() {
     load_profile_json "${PROFILE_JSON}" "${RESOLVED_PROFILE}"
   fi
   validate_resolved_profile
+  if [[ "${DEFAULT_THINKING_LEVEL}" == medium || "${DEFAULT_THINKING_LEVEL}" == minimal ]]; then
+    log_warn "This model has no thinking level '${DEFAULT_THINKING_LEVEL}': omp runs it as low. Use low or high."
+  fi
   if needs_network; then
     check_tls_env
   fi
