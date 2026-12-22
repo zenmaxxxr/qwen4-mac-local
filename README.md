@@ -34,6 +34,8 @@ bash ~/qwen4-mac-local/scripts/setup-qwen4-local.sh --uninstall
 
 Full documentation, verification commands, security checklist, and hardware caveats: [docs/work-laptop-setup.md](docs/work-laptop-setup.md).
 
+Want to run one quick 5-minute benchmark round with your own assistant and bring back safe hardware numbers? See [docs/work-laptop-bench-guide.md](docs/work-laptop-bench-guide.md).
+
 ## License
 
 Apache-2.0 — see [LICENSE](LICENSE).
