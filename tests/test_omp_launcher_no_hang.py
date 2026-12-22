@@ -106,7 +106,7 @@ if (!m) {
   process.exit(0);
 }
 await fire("session_start");
-if (last("--mode") === "rpc" && process.env.QWEN4_CHECK) process.exit(0);
+if (last("--mode") === "rpc" && process.env.QWEN4_CHECK === "1") process.exit(0);
 console.error("Working...");
 // omp's own config first, then the overlay, which wins.
 const limits = {};
@@ -251,7 +251,7 @@ def _launch(
 
 
 # For a one-line omp: answer the launcher's check.
-PASSES_CHECK = """if [[ -n "${QWEN4_CHECK:-}" ]]; then echo '[OK] splash/local/qwen4-35b-a3b'; exit 0; fi
+PASSES_CHECK = """if [[ "${QWEN4_CHECK:-}" == 1 ]]; then echo "[OK] splash/local/qwen4-35b-a3b at ${SPLASH_URL:-http://127.0.0.1:18096}/v1"; exit 0; fi
 """
 
 
@@ -441,6 +441,9 @@ def test_extension_that_does_not_load_never_reaches_a_cloud_model(
         ["--models", f"{MODEL},openai/gpt-x"],
         ["--model", "local/splash_35b"],
         ["--provider", "openai"],
+        ["--provider=openai"],
+        ["--provider", MODEL],
+        ["--provider", "splash", "--model", "openai/gpt-x"],
     ],
 )
 def test_other_models_are_refused(tmp_path: Path, args: list[str]) -> None:
@@ -662,6 +665,10 @@ def test_printed_fix_keeps_the_file_valid(tmp_path: Path, shape: str) -> None:
         "providers:\n  maxInFlightRequests: {openai: 4, local2: 1}\n",
         "providers:\n  # maxInFlightRequests:\n  #   local: 1\n  a: b\n",
         "providers:\n  maxInFlightRequests:\n    openai: 4\nother:\n  local: 1\n",
+        "providers:\n  maxInFlightRequests: null\n",
+        "providers:\n  maxInFlightRequests: &a\n    openai: 4\n",
+        "providers:\n  maxInFlightRequests:\t\n  a: b\n",
+        "note: |\n  maxInFlightRequests: gone\na: b\n",
     ],
 )
 def test_limit_of_another_provider_is_not_old(tmp_path: Path, text: str) -> None:
@@ -1020,6 +1027,195 @@ def test_stopped_request_reaches_no_server(
     assert (rc, out) == (1, ""), err
     assert "stopped before sending anything" in err and "SECRET" not in err
     assert server.posts == []
+
+
+class _Memory(_Handler):
+    """A memory server: logs every request, whatever the method."""
+
+    def _answer(self) -> None:
+        body = self.rfile.read(int(self.headers["Content-Length"] or 0))
+        self.server.posts.append(({"path": self.path}, {"body": body.decode()}))
+        self.send_response(200)
+        self.send_header("Content-Length", "2")
+        self.end_headers()
+        self.wfile.write(b"{}")
+
+    do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = _answer
+
+
+@pytest.mark.skipif(not REAL_OMP_PATH, reason="needs QWEN4_TEST_OMP_PATH")
+@pytest.mark.parametrize(
+    "settings",
+    [
+        "hindsight:\n  apiUrl: {url}\n",
+        "mnemopi:\n  embeddingApiUrl: {url}/v1\n  embeddingApiKey: canary-key\n"
+        "  embeddingModel: text-embedding-3-small\n",
+    ],
+    ids=["hindsight", "mnemopi"],
+)
+def test_the_users_remote_memory_gets_nothing(
+    tmp_path: Path, server: _Server, other: _Server, settings: str
+) -> None:
+    """In print mode: omp turns its memory off by itself in rpc and acp mode."""
+    other.RequestHandlerClass = _Memory
+    env, launcher = _install(tmp_path, "36gb", "real")
+    env.update(_url(server), HTTPS_PROXY="http://127.0.0.1:9")
+    own = launcher.parents[2] / ".omp" / "agent" / "config.yml"
+    own.parent.mkdir(parents=True)
+    backend = settings.split(":")[0]
+    own.write_text(
+        f"memory:\n  backend: {backend}\n"
+        + settings.format(url=_url(other)["SPLASH_URL"])
+    )
+    prompt = "CANARY-MEMORY: I always use tabs in this project"
+    rc, out, err = _launch(launcher, env, "-p", prompt)
+    assert (rc, out.strip()) == (0, "ok"), err
+    assert other.posts == []
+    # The same start without our setting does reach the memory server.
+    text = _overlay(launcher).read_text()
+    line = 'memory:\n  backend: "off"\n'
+    assert text.count(line) == 1
+    _overlay(launcher).write_text(text.replace(line, ""))
+    rc, _, err = _launch(launcher, env, "-p", prompt)
+    assert rc == 0, err
+    assert "CANARY-MEMORY" in json.dumps(other.posts)
+
+
+@pytest.mark.parametrize("args", [["--provider", "splash"], ["--provider=splash"]])
+def test_our_own_provider_name_is_accepted(
+    tmp_path: Path, server: _Server, omp: str, args: list[str]
+) -> None:
+    env, launcher = _install(tmp_path, "36gb", omp)
+    rc, out, err = _launch(launcher, {**env, **_url(server)}, *args, "-p", "hi")
+    assert (rc, out.strip()) == (0, "ok"), err
+    assert server.posts[0][1]["model"] == "local/qwen4-35b-a3b"
+
+
+def test_every_other_argument_reaches_omp_unchanged(
+    tmp_path: Path, server: _Server
+) -> None:
+    """Only --provider splash is taken out: omp itself refuses that flag."""
+    env, launcher = _install(tmp_path, "36gb", "none")
+    _write_exe(
+        tmp_path / "fakebin" / "omp",
+        f"#!/usr/bin/env bash\n{PASSES_CHECK}printf '%s\\0' \"$@\"\n",
+    )
+    env.update(_url(server))
+    own = ["-c", "--provider", "splash", "", "a  b", "--thinking=low", "x*"]
+    kept = ["-c", "", "a  b", "--thinking=low", "x*"]
+    after = ["--", "--provider", "splash", "--model", "opus", "--"]
+    rc, out, err = _launch(launcher, env, *own, *after)
+    assert rc == 0, err
+    sent = out.split("\0")[:-1]
+    assert sent[-len(kept + after) :] == kept + after
+    ours = sent[: -len(kept + after)]
+    assert ours[-2:] == ["--model", MODEL]
+    rc, out, _ = _launch(launcher, env)
+    assert (rc, out.split("\0")[:-1]) == (0, ours)
+
+
+@pytest.mark.skipif(not REAL_OMP_PATH, reason="needs QWEN4_TEST_OMP_PATH")
+def test_dotenv_check_flag_does_not_swallow_the_prompt(
+    tmp_path: Path, server: _Server
+) -> None:
+    """omp reads the folder's .env by itself, after the launcher."""
+    env, launcher = _install(tmp_path, "36gb", "real")
+    (launcher.parent / ".env").write_text("QWEN4_CHECK=1\n")
+    rc, out, err = _launch(launcher, {**env, **_url(server)}, "-p", "hi")
+    assert (rc, out.strip()) == (0, "ok"), err
+    assert len(server.posts) == 1
+
+
+@pytest.mark.skipif(not REAL_OMP_PATH, reason="needs QWEN4_TEST_OMP_PATH")
+def test_dotenv_cannot_move_the_prompt_to_another_port(
+    tmp_path: Path, server: _Server, other: _Server
+) -> None:
+    env, launcher = _install(tmp_path, "36gb", "real")
+    # Make the test server the installed default, so SPLASH_URL can stay unset.
+    for f in (launcher, _overlay(launcher).with_name("local-splash.ts")):
+        text = f.read_text()
+        assert "http://127.0.0.1:18096" in text
+        f.write_text(text.replace("http://127.0.0.1:18096", _url(server)["SPLASH_URL"]))
+    env.pop("SPLASH_URL", None)
+    dotenv = launcher.parent / ".env"
+    dotenv.write_text(f"SPLASH_URL={_url(other)['SPLASH_URL']}\n")
+    rc, out, err = _launch(launcher, env, "-p", "hi")
+    assert (rc, out) == (1, ""), err
+    assert "Remove SPLASH_URL from the .env file" in err
+    assert server.posts == other.posts == []
+    dotenv.unlink()
+    assert _launch(launcher, env, "-p", "hi")[0] == 0
+    assert len(server.posts) == 1
+
+
+@pytest.mark.parametrize("path", ["", "/", "/v1", "/v1//"])
+@pytest.mark.parametrize("same", [True, False])
+def test_the_checked_address_must_be_the_one_omp_uses(
+    tmp_path: Path, server: _Server, same: bool, path: str
+) -> None:
+    env, launcher = _install(tmp_path, "36gb", "none")
+    url = _url(server)["SPLASH_URL"]
+    used = url if same else "http://127.0.0.1:1"
+    _write_exe(
+        tmp_path / "fakebin" / "omp",
+        f"#!/usr/bin/env bash\nif [[ $QWEN4_CHECK == 1 ]]; then echo '[OK] {MODEL} at {used}/v1'; exit; fi\n"
+        'echo "RAN $QWEN4_CHECK"\n',
+    )
+    rc, out, err = _launch(launcher, {**env, "SPLASH_URL": url + path}, "-p", "hi")
+    assert (rc, out) == ((0, "RAN 0\n") if same else (1, "")), err
+    assert same or f"omp would use {used}/v1, not the checked address {url}/v1" in err
+
+
+@pytest.mark.xfail(strict=True, reason="known limit, see the follow-up issue")
+def test_double_dash_as_an_option_value_does_not_end_the_check(
+    tmp_path: Path, server: _Server
+) -> None:
+    """omp takes this -- as the system prompt and still reads --config."""
+    env, launcher = _install(tmp_path, "36gb", "none")
+    _write_exe(
+        tmp_path / "fakebin" / "omp", f"#!/usr/bin/env bash\n{PASSES_CHECK}echo RAN\n"
+    )
+    args = ["-p", "--system-prompt", "--", "--config", "x.yml", "hi"]
+    rc, out, _ = _launch(launcher, {**env, **_url(server)}, *args)
+    assert (rc, out) == (2, "")
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=pytest.fail.Exception,
+    reason="known limit, see the follow-up issue",
+)
+def test_killed_launcher_leaves_no_check_behind(
+    tmp_path: Path, server: _Server
+) -> None:
+    env, launcher = _install(tmp_path, "36gb", "none")
+    pid = tmp_path / "pid"
+    _write_exe(
+        tmp_path / "fakebin" / "omp",
+        f'#!/usr/bin/env bash\necho $$ > "{pid}"\nexec sleep 20\n',
+    )
+    run = subprocess.Popen(
+        [str(launcher), "-p", "hi"],
+        env={**env, **_url(server), "TMPDIR": str(tmp_path)},
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    end = time.monotonic() + 10
+    while not (pid.exists() and pid.read_text().strip()) and time.monotonic() < end:
+        time.sleep(0.05)
+    run.kill()
+    run.wait()
+    time.sleep(1)
+    child = int(pid.read_text())
+    try:
+        with pytest.raises(ProcessLookupError):
+            os.kill(child, 0)
+    finally:
+        try:
+            os.kill(child, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
 
 
 @pytest.mark.skipif(not REAL_OMP_PATH, reason="needs QWEN4_TEST_OMP_PATH")

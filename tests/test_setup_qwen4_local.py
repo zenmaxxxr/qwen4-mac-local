@@ -548,6 +548,8 @@ def test_full_mocked_install_and_generated_files(
     assert 'cacheWarming: "off"' in yml_txt
     assert "maxInFlightRequests" not in yml_txt
     assert f"maxConcurrency: {expected_task_conc}" in yml_txt
+    assert "  workerThreads: 0\n" in yml_txt
+    assert '\nmemory:\n  backend: "off"\n' in yml_txt
     assert "thresholdTokens: 100000" in yml_txt
     assert "keepRecentTokens: 20000" in yml_txt
 
@@ -559,7 +561,7 @@ def test_full_mocked_install_and_generated_files(
         'OMP_ARGS=(--thinking high --config "${QWEN4_OMP_DIR}/local.yml"'
         ' --extension "${QWEN4_OMP_DIR}/local-splash.ts")' in omp_txt
     )
-    assert 'exec omp "${COMMAND}" "${OMP_ARGS[@]}" "$@"' in omp_txt
+    assert 'exec omp "${COMMAND}" "${OMP_ARGS[@]}" ${args[@]+"${args[@]}"}' in omp_txt
 
     # Ensure zero hardcoded personal usernames or host home paths in any generated file
     for path in (start_sh, stop_sh, omp_bin, ext_ts, local_yml):

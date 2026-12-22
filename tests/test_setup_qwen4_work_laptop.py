@@ -209,7 +209,7 @@ def _recording_omp(fake_bin: Path, log_dir: Path) -> None:
     _write_exe(
         fake_bin / "omp",
         f"""#!/usr/bin/env bash
-if [[ -n "${{QWEN4_CHECK:-}}" ]]; then echo '[OK] splash/local/qwen4-35b-a3b'; exit 0; fi
+if [[ "${{QWEN4_CHECK:-}}" == 1 ]]; then echo "[OK] splash/local/qwen4-35b-a3b at ${{SPLASH_URL:-http://127.0.0.1:18096}}/v1"; exit 0; fi
 printf '%s\\n' "$@" > "{log_dir}/omp-args"
 for v in NO_PROXY no_proxy HTTPS_PROXY SSL_CERT_FILE AWS_PROFILE CLAUDE_CODE_USE_BEDROCK OMP_NO_WEBP; do
   if printenv "$v" >/dev/null 2>&1; then printf '%s=%s\\n' "$v" "$(printenv "$v")"; fi
@@ -2847,7 +2847,7 @@ def test_no_proxy_routing_matches_the_plain_shell(
     _write_exe(
         _fakebin(env) / "omp",
         "#!/usr/bin/env bash\n"
-        """if [[ -n "${QWEN4_CHECK:-}" ]]; then echo '[OK] splash/local/qwen4-35b-a3b'; exit 0; fi\n"""
+        """if [[ "${QWEN4_CHECK:-}" == 1 ]]; then echo "[OK] splash/local/qwen4-35b-a3b at ${SPLASH_URL:-http://127.0.0.1:18096}/v1"; exit 0; fi\n"""
         f'exec "{sys.executable}" -I -c "{code}"\n',
     )
     run_env = dict(env, HTTPS_PROXY="http://proxy.corp.invalid:3128")

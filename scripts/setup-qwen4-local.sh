@@ -2037,7 +2037,9 @@ is_old_extension() { grep -Fq 'registerProvider("local"' "$1" 2>/dev/null; }
 old_limit_fix() {
   awk '
     { line[NR] = $0; match($0, /^ */); ind[NR] = RLENGTH; skip[NR] = ($0 ~ /^[ \t\r]*(#|$)/) }
+    !skip[NR] && /(^|[^A-Za-z0-9_.-])local["\047]? *:/ { has_local = 1 }
     END {
+      if (!has_local) { print "none"; exit }
       q = "[\"\047]?"
       header = "^ *" q "maxInFlightRequests" q " *: *$"
       local = q "local" q " *:"
@@ -2604,7 +2606,7 @@ const DEFAULT_BASE_URL = "http://${HOST}:${PORT}/v1";
 // would get the prompt.
 const LOOPBACK_HOSTS = ["127.0.0.1", "localhost"];
 
-// SPLASH_URL may only point at this machine: prompts never leave loopback.
+// SPLASH_URL may only point at this machine.
 function loopbackBaseUrl(raw: string | undefined): string {
 	if (!raw) {
 		return DEFAULT_BASE_URL;
@@ -2688,7 +2690,7 @@ export default function localSplash(omp: any) {
 	omp.on("session_start", (event: unknown, ctx: any) => {
 		guard(event, ctx);
 		// omp-qwen4 starts omp once with QWEN4_CHECK, to learn this and no more.
-		if (process.env.QWEN4_CHECK) {
+		if (process.env.QWEN4_CHECK === "1") {
 			console.log(\`[OK] ${OMP_MODEL_REF} at \${BASE_URL}\`);
 			process.exit(0);
 		}
@@ -2798,6 +2800,8 @@ task:
   agentModelOverrides:
     task: ${OMP_MODEL_REF}:${DEFAULT_THINKING_LEVEL}
   maxConcurrency: ${TASK_MAX_CONCURRENCY}
+  # Sub-agents stay on the main thread, under the checks of local-splash.ts.
+  workerThreads: 0
   maxEffort: ${DEFAULT_THINKING_LEVEL}
   # A low-effort parent can still dispatch high-effort subagents.
   capEffortAtParent: false
@@ -2807,6 +2811,10 @@ task:
   disabledAgents:
     - scout
     - sonic
+
+# omp's memory can send the conversation to another server.
+memory:
+  backend: "off"
 
 advisor:
   enabled: false
@@ -2897,7 +2905,9 @@ $(render_no_proxy_block)
 OMP_ARGS=(--thinking ${DEFAULT_THINKING_LEVEL} --config "\${QWEN4_OMP_DIR}/local.yml" --extension "\${QWEN4_OMP_DIR}/local-splash.ts")
 MODEL="${OMP_MODEL_REF}"
 OMP_ARGS+=(--model "\${MODEL}")
-unset PI_SMOL_MODEL PI_SLOW_MODEL PI_PLAN_MODEL PI_CONFIG_FILES QWEN4_CHECK
+unset PI_SMOL_MODEL PI_SLOW_MODEL PI_PLAN_MODEL PI_CONFIG_FILES
+# Set, not unset: omp fills unset names from a .env file in this folder.
+export QWEN4_CHECK=0
 if [[ "\${OFFLINE}" == "1" ]]; then
   OMP_ARGS+=(--offline)
 fi
@@ -2926,9 +2936,12 @@ case "\${1:-}" in
 esac
 # Only our model, and only the levels it has (omp runs others as the nearest one).
 flag=""
+only_prompt=0
+args=()
 for arg in "\$@"; do
   # After -- omp reads everything as the prompt.
-  if [[ "\${arg}" == -- ]]; then break; fi
+  if [[ "\${arg}" == -- ]]; then only_prompt=1; fi
+  if (( only_prompt == 1 )); then args+=("\${arg}"); continue; fi
   # Read --flag=value like --flag value.
   value="\${arg}"
   if [[ "\${arg}" =~ ^(-m|--[a-z-]+)=(.*)\$ ]]; then
@@ -2941,7 +2954,7 @@ for arg in "\$@"; do
   fi
   level=low
   case "\${flag}" in
-    --model|-m|--models|--smol|--slow|--plan|--prewalk-into|--plan-yolo-into|--provider|--preset)
+    --model|-m|--models|--smol|--slow|--plan|--prewalk-into|--plan-yolo-into|--preset)
       case "\${value}" in
         "\${MODEL}") ;;
         "\${MODEL}":*) level="\${value#"\${MODEL}":}" ;;
@@ -2950,6 +2963,15 @@ for arg in "\$@"; do
           exit 2
           ;;
       esac
+      ;;
+    --provider)
+      if [[ "\${value}" != ${OMP_PROVIDER} ]]; then
+        printf '[ERROR] omp-qwen4 uses only %s, not --provider %s. For other models run plain omp.\n' "\${MODEL}" "\${value}" >&2
+        exit 2
+      fi
+      # omp reads this flag before it loads our extension and would refuse it.
+      flag=""
+      continue
       ;;
     --mode) case "\${value}" in rpc|rpc-ui|acp) keep_stdin=1 ;; esac ;;
     --thinking) level="\${value}" ;;
@@ -2962,6 +2984,7 @@ for arg in "\$@"; do
       ;;
   esac
   flag="\${arg}"
+  if [[ "\${arg}" != --provider ]]; then args+=("\${arg}"); fi
 done
 # Without a terminal omp reads stdin to its end before it starts, so a pipe that
 # a script or an agent leaves open blocks it forever. Only rpc and acp need it.
@@ -2985,7 +3008,7 @@ elif [[ "\${splash_url}" =~ ^http://(127\.0\.0\.1|localhost)(:[0-9]+)?(/|\$) ]];
     exit 1
   fi
 else
-  printf '[ERROR] SPLASH_URL must be http://127.0.0.1:<port>: prompts never leave this Mac. Unset it to use port ${PORT}.\n' >&2
+  printf '[ERROR] SPLASH_URL must be http://127.0.0.1:<port>, because omp-qwen4 uses only a model server on this Mac; unset it to use port ${PORT}.\n' >&2
   exit 1
 fi
 # Which server does omp really use? Start it once without a prompt ("rpc" mode,
@@ -3027,6 +3050,12 @@ if ! ok="\$(grep -m1 '^\[OK\] ' "\${seen}")"; then
   exit 1
 fi
 check_pid=""
+# A .env file can give omp another address than the one checked above.
+checked="\$(printf '%s' "\${splash_url}" | sed -e 's#/*\$##' -e 's#/v1\$##')/v1"
+if [[ "\${ok}" != "[OK] \${MODEL} at \${checked}" ]]; then
+  printf '[ERROR] omp would use %s, not the checked address %s. Remove SPLASH_URL from the .env file in this folder, or set it in your shell.\n' "\${ok##* }" "\${checked}" >&2
+  exit 1
+fi
 rm -f "\${seen}"
 trap - EXIT INT TERM HUP
 if [[ "\${COMMAND}" == models ]]; then
@@ -3036,7 +3065,7 @@ fi
 if [[ ! -t 0 || ! -t 1 ]]; then
   printf '[INFO] If the model sends nothing, omp stops with an error after at most $(( 2 * FIRST_EVENT_TIMEOUT_S / 60 )) minutes (2 tries of ${FIRST_EVENT_TIMEOUT_S} s). Then the server is stuck or overloaded: read ~/.local/state/qwen4-splash/splash.log and ~/.omp/logs.\n' >&2
 fi
-exec omp "\${COMMAND}" "\${OMP_ARGS[@]}" "\$@"
+exec omp "\${COMMAND}" "\${OMP_ARGS[@]}" \${args[@]+"\${args[@]}"}
 EOF
 }
 
