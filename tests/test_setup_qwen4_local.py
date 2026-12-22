@@ -384,7 +384,7 @@ def test_profile_json_override_and_validation(tmp_path: Path) -> None:
     profile_path.write_text(
         json.dumps(
             {
-                "default_thinking_level": "medium",
+                "default_thinking_level": "low",
                 "compaction": {"thresholdTokens": 90000, "keepRecentTokens": 16000},
                 "sampling": {"temperature": 0.8, "top_p": 0.9, "top_k": 40},
                 "port": 18100,
@@ -407,7 +407,7 @@ def test_profile_json_override_and_validation(tmp_path: Path) -> None:
     assert "--max-context 196608" in res.stdout
     assert "--max-concurrent-requests 2 " in res.stdout
     assert "maxInFlightRequests=none" in res.stdout
-    assert "defaultThinkingLevel=medium" in res.stdout
+    assert "defaultThinkingLevel=low" in res.stdout
     assert "compaction.thresholdTokens=90000" in res.stdout
     assert "keepRecentTokens=16000" in res.stdout
     assert "temperature=0.8, top_p=0.9, top_k=40" in res.stdout

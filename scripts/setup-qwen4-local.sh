@@ -5,9 +5,8 @@
 # Zero personal paths, usernames, secrets, or private IP.
 # Loopback-only (127.0.0.1) by design.
 #
-# Company laptops: this script only coexists with MDM (e.g. Jamf), VPN / web
-# filters (e.g. FortiClient), endpoint security (e.g. Defender), proxies and
-# cert policies. It never disables, bypasses, hides from or weakens them, and
+# Company laptops: this script only coexists with device management, VPN or web
+# filters, endpoint protection, proxies and cert policies. It never disables, bypasses, hides from or weakens them, and
 # it stops with an error when the shell has TLS checks turned off.
 # Runs on the stock macOS /bin/bash 3.2 (no bash 4+ features).
 
@@ -816,8 +815,8 @@ apply_profile_defaults() {
   VERIFY_ROWS="auto"
   EXPERT_MEMORY=""
   EXPERT_FILE_CACHE=""
-  # Longest wait for the first token of a cold prompt. An 18-core M3 Pro reads
-  # about 700 tok/s: a full 256K context takes about 375 s; 600 adds 60%.
+  # Longest wait for the first token of a cold prompt. On a slow 36 GB Mac,
+  # assumed 700 tok/s, a full 256K context takes about 375 s; 600 adds 60%.
   FIRST_EVENT_TIMEOUT_S=600
 
   case "${prof}" in
@@ -858,7 +857,7 @@ apply_profile_defaults() {
     48gb)
       MAX_CONTEXT=524288
       MAX_TOKENS=65536
-      # A full 512K context at the same 700 tok/s takes about 750 s.
+      # A full 512K context at the same assumed 700 tok/s takes about 750 s.
       FIRST_EVENT_TIMEOUT_S=900
       MAX_IN_FLIGHT=4
       TASK_MAX_CONCURRENCY=3
@@ -1275,8 +1274,8 @@ v = pick(
 )
 if v is not None:
     sv = str(v).lower()
-    if sv not in ("low", "medium", "high", "xhigh"):
-        print(f"Profile JSON 'default_thinking_level' must be low|medium|high|xhigh, got {v!a}", file=sys.stderr)
+    if sv not in ("low", "high", "xhigh"):
+        print(f"Profile JSON 'default_thinking_level' must be low|high|xhigh (the model has no other level), got {v!a}", file=sys.stderr)
         sys.exit(1)
     out["DEFAULT_THINKING_LEVEL"] = sv
 
@@ -1910,6 +1909,9 @@ classify_target() {
     printf 'create'
   elif [[ ! -f "${target}" ]]; then
     printf 'skip-nonfile'
+  elif [[ ! -s "${target}" ]]; then
+    # An empty file holds nothing of yours: write it like a missing one.
+    printf 'create'
   elif ! is_ours "${target}"; then
     printf 'skip-notours'
   elif ! cmp -s "${staged}" "${target}"; then
@@ -2025,19 +2027,71 @@ sweep_dead_temps() {
 
 # Earlier versions limited omp's requests in local.yml, and their extension made
 # omp wait on itself forever at that limit. Both files are replaced.
-has_request_limit() { grep -q '^ *maxInFlightRequests:' "$1" 2>/dev/null; }
-is_old_overlay() { has_request_limit "$1" || grep -Fq "${OLD_OMP_MODEL_REF}" "$1" 2>/dev/null; }
+is_old_overlay() { [[ "$(old_limit_fix "$1")" != none ]] || grep -Fq "${OLD_OMP_MODEL_REF}" "$1" 2>/dev/null; }
 is_old_extension() { grep -Fq 'registerProvider("local"' "$1" 2>/dev/null; }
 
+# How to remove the request limit of provider "local" from an omp config file:
+# "none" (it has no such limit), "manual" (a shape sed cannot edit safely), or
+# the sed expressions. Each one names its line and what must be on it, so a
+# second run changes nothing. Limits of other providers stay.
+old_limit_fix() {
+  awk '
+    { line[NR] = $0; match($0, /^ */); ind[NR] = RLENGTH; skip[NR] = ($0 ~ /^[ \t\r]*(#|$)/) }
+    END {
+      q = "[\"\047]?"
+      header = "^ *" q "maxInFlightRequests" q " *: *$"
+      local = q "local" q " *:"
+      for (n = 1; n <= NR; n++) {
+        c = line[n]; sub(/[ \t]+#.*$/, "", c)
+        if (skip[n] || c !~ /maxInFlightRequests/) continue
+        if (c !~ header) {
+          # One line, {like: this}: only another provider is fine.
+          if (c ~ ("[{, ]" local) || c !~ /maxInFlightRequests[^{]*[{][^{}]*[}]/) manual = 1
+          continue
+        }
+        child = -1; at = 0; others = 0; odd = 0
+        for (m = n + 1; m <= NR; m++) {
+          if (skip[m]) continue
+          if (ind[m] <= ind[n]) break
+          if (child < 0) child = ind[m]
+          if (line[m] ~ /^ *(<<|[{&*])/) manual = 1
+          if (ind[m] != child) odd = 1
+          else if (line[m] ~ ("^ *" local)) {
+            if (at || line[m] !~ /^ *local: *[0-9]+ *(#.*)?$/) odd = 1
+            at = m
+          } else others = 1
+        }
+        if (!at) continue
+        if (odd) manual = 1
+        found++
+        fix = sprintf("-e \047%d{/ local:/d;}\047 ", at)
+        if (others) continue
+        # Without its last entry the header goes too, unless that empties its parent.
+        kept = (ind[n] == 0 || (m <= NR && ind[m] == ind[n]))
+        for (k = n - 1; k > 0 && !kept; k--) {
+          if (skip[k]) continue
+          if (ind[k] < ind[n]) break
+          kept = (ind[k] == ind[n])
+        }
+        if (!kept) manual = 1
+        fix = sprintf("-e \047%d{/maxInFlightRequests/d;}\047 ", n) fix
+      }
+      if (manual || found > 1) print "manual"
+      else print (found ? fix : "none")
+    }' "$1" 2>/dev/null || printf 'none\n'
+}
+
 hint_old_overlay() {
-  local f="$1" limit=""
-  if grep -A1 '^ *maxInFlightRequests: *$' "${f}" | grep -Eq '^ +local: *[0-9]+ *$'; then
-    limit="-e '/^ *maxInFlightRequests: *\$/,/^ *local:/d' "
-  elif has_request_limit "${f}"; then
-    log_warn "${f} limits omp's requests. Remove its maxInFlightRequests entry for 'local'."
+  local f="$1" fix
+  fix="$(old_limit_fix "${f}")"
+  log_warn "${f} is from an earlier version, which could make omp hang."
+  if [[ "${fix}" == manual ]]; then
+    log_warn "Edit it yourself: remove the 'local' entry of maxInFlightRequests, and change ${OLD_OMP_MODEL_REF} to ${OMP_MODEL_REF}."
+    return 0
   fi
-  log_warn "${f} is from an earlier version, which could make omp hang. To update it (keeps a .bak copy), run:"
-  printf '  sed -i.bak %s-e "s#%s#%s#g" "%s"\n' "${limit}" "${OLD_OMP_MODEL_REF}" "${OMP_MODEL_REF}" "${f}" >&2
+  if [[ "${fix}" == none ]]; then fix=""; fi
+  log_warn "To update it (keeps a .bak copy), run:"
+  printf '  sed -i.bak %s-e "s#%s#%s#g" "%s"\n' "${fix}" "${OLD_OMP_MODEL_REF}" "${OMP_MODEL_REF}" "${f}" >&2
 }
 
 install_managed() {
@@ -2537,7 +2591,8 @@ render_omp_extension() {
 // Portable omp extension for local Splash 1.9.1 (loopback 127.0.0.1:${PORT}).
 // Generated by setup-qwen4-local.sh (profile: ${RESOLVED_PROFILE}).
 // Loaded only by omp-qwen4 (--extension), never from ~/.omp/agent/extensions.
-// Data only: it imports nothing, and omp's own OpenAI client sends the requests.
+// It describes the model and stops omp if another server would get the prompt.
+// It imports nothing, and omp's own OpenAI client sends the requests.
 
 if (!process.env.OMP_NO_WEBP) {
 	process.env.OMP_NO_WEBP = "1";
@@ -2571,7 +2626,85 @@ const BASE_URL = loopbackBaseUrl(process.env.SPLASH_URL);
 
 const PRESERVE_THINKING = ${PRESERVE_THINKING};
 
+// Printed when omp ends: its screen would hide an earlier line.
+let problem = "";
+process.on("exit", () => {
+	if (problem) {
+		console.error(\`[ERROR] \${problem}\`);
+		process.exitCode = 1;
+	}
+});
+
+// omp may resolve our model name to another server: a "splash" provider in your
+// own omp files wins over this one, and /model can pick any model.
+// omp ignores an error thrown in a hook and sends the request, so any doubt stops.
+function stop(why: string, fix: string) {
+	problem = \`omp-qwen4 stopped before sending anything: \${why}; \${fix}.\`;
+	process.exit(1);
+}
+
+function onlyLocal(ctx: any) {
+	let used = "an unknown model";
+	try {
+		if (ctx.model.baseUrl === BASE_URL) return;
+		used = \`\${ctx.model.provider}/\${ctx.model.id}\`;
+	} catch {}
+	stop(
+		\`omp would use \${used} at another address than \${BASE_URL}\`,
+		'rename any provider called "${OMP_PROVIDER}" in your own omp files (such as ~/.omp/agent/models.yml), or run plain omp for other models',
+	);
+}
+
+// omp takes the models of side jobs (titles, describing an attached image), sub-
+// agents and /model from its registry, and shows no hook a side job's request.
+// So the registry gives out the local model only; a refresh keeps it that way.
+const limited = new WeakSet();
+function hideOthers(registry: any) {
+	const local = (m: any) => m.baseUrl === BASE_URL;
+	try {
+		if (!limited.has(registry)) {
+			for (const name of ["getAll", "getAvailableForProviders", "getProviderModels"]) {
+				const list = registry[name].bind(registry);
+				registry[name] = (...args: unknown[]) => list(...args).filter(local);
+			}
+			const find = registry.find.bind(registry);
+			registry.find = (...args: unknown[]) => [find(...args)].filter((m) => m && local(m))[0];
+			limited.add(registry);
+		}
+		if (registry.getAll("all").every(local) && registry.getAvailable("all").every(local)) return;
+	} catch {}
+	stop(
+		"this omp version does not let it hide other models",
+		"update this installer and re-run setup-qwen4-local.sh --update-profile, or go back to the omp version you had before",
+	);
+}
+
+function guard(_event: unknown, ctx: any) {
+	onlyLocal(ctx);
+	hideOthers(ctx.modelRegistry);
+}
+
 export default function localSplash(omp: any) {
+	omp.on("session_start", (event: unknown, ctx: any) => {
+		guard(event, ctx);
+		// omp-qwen4 starts omp once with QWEN4_CHECK, to learn this and no more.
+		if (process.env.QWEN4_CHECK) {
+			console.log(\`[OK] ${OMP_MODEL_REF} at \${BASE_URL}\`);
+			process.exit(0);
+		}
+	});
+	omp.on("before_provider_request", guard);
+	omp.on("agent_end", (event: any, ctx: any) => {
+		// omp -p exits 0 when a reply has no text (a broken or empty answer).
+		problem = "";
+		try {
+			const reply = event.messages.filter((m: any) => m.role === "assistant").pop();
+			const usable = reply.content.some((c: any) => c.type === "toolCall" || (c.type === "text" && c.text.trim()));
+			if ((ctx.mode === "print" || ctx.mode === "json") && reply.stopReason === "stop" && !usable) {
+				problem = "The model server sent no usable answer. Read ~/.local/state/qwen4-splash/splash.log.";
+			}
+		} catch {}
+	});
 	omp.registerProvider("${OMP_PROVIDER}", {
 		baseUrl: BASE_URL,
 		api: "openai-completions",
@@ -2648,19 +2781,17 @@ temperature: ${TEMPERATURE}
 topP: ${TOP_P}
 topK: ${TOP_K}
 
-# This launcher uses the local model only.
-enabledModels:
-  - ${OMP_MODEL_REF}
-
-# No request limit here: Splash queues what is above its own limit.
+# No request limit here: Splash queues what is above its own limit. The
+# first-event timer below also runs while a request waits in that queue.
 providers:
   cacheWarming: "off"
   streamFirstEventTimeoutSeconds: ${FIRST_EVENT_TIMEOUT_S}
   streamIdleTimeoutSeconds: 180
 
-# A silent local server is an error: one more try, and no other model.
+# A silent local server is an error, and no other model answers instead.
+# omp's client tries each request twice by itself; a retry here doubles that.
 retry:
-  maxRetries: 1
+  maxRetries: 0
   modelFallback: false
 
 task:
@@ -2718,29 +2849,16 @@ EOF
 }
 
 render_omp_launcher() {
-  local offline_default=0 guard=""
+  local offline_default=0 levels="low|high|off" allowed="low, high or off"
   if (( OFFLINE == 1 )); then
     offline_default=1
   fi
-  if ! xhigh_allowed; then
-    guard="# xhigh guard: this profile has max_tokens ${MAX_TOKENS}; xhigh needs >= ${XHIGH_MIN_MAX_TOKENS}.
-# Case does not matter (XHIGH, XHigh); --flag value and --flag=value both count.
-prev=\"\"
-for arg in \"\$@\"; do
-  lc=\"\$(printf '%s' \"\${arg}\" | tr '[:upper:]' '[:lower:]')\"
-  bad=0
-  case \"\${lc}\" in
-    --thinking=xhigh|--model=*:xhigh|-m=*:xhigh) bad=1 ;;
-  esac
-  if [[ \"\${prev}\" == --thinking && \"\${lc}\" == xhigh ]]; then bad=1; fi
-  if [[ ( \"\${prev}\" == --model || \"\${prev}\" == -m ) && \"\${lc}\" == *:xhigh ]]; then bad=1; fi
-  if (( bad == 1 )); then
-    printf '[ERROR] xhigh needs max_tokens >= %s; this install has ${MAX_TOKENS}. Use high, or re-run setup with a profile that raises max_tokens.\\n' \"${XHIGH_MIN_MAX_TOKENS}\" >&2
-    exit 2
-  fi
-  prev=\"\${lc}\"
-done
-"
+  if xhigh_allowed; then
+    levels="low|high|xhigh|off"
+    allowed="low, high, xhigh or off"
+  else
+    # xhigh guard: with a small max_tokens, xhigh spends all of it on thinking.
+    allowed+=" (xhigh needs max_tokens >= ${XHIGH_MIN_MAX_TOKENS}; this install has ${MAX_TOKENS})"
   fi
   cat <<EOF
 #!/usr/bin/env bash
@@ -2761,8 +2879,8 @@ case "\${OFFLINE}" in
     ;;
 esac
 for f in "\${QWEN4_OMP_DIR}/local.yml" "\${QWEN4_OMP_DIR}/local-splash.ts"; do
-  if [[ ! -f "\${f}" ]]; then
-    printf '[ERROR] Missing %s. Re-run setup-qwen4-local.sh --skip-download.\n' "\${f}" >&2
+  if [[ ! -s "\${f}" ]]; then
+    printf '[ERROR] Missing or empty: %s. Re-run setup-qwen4-local.sh --skip-download.\n' "\${f}" >&2
     exit 1
   fi
 done
@@ -2770,19 +2888,21 @@ if grep -Fq "${OLD_OMP_MODEL_REF}" "\${QWEN4_OMP_DIR}/local.yml"; then
   printf '[ERROR] %s/local.yml still names the old model ${OLD_OMP_MODEL_REF}. Re-run setup-qwen4-local.sh --update-profile: it updates the file, or prints the command that does.\n' "\${QWEN4_OMP_DIR}" >&2
   exit 1
 fi
+if ! command -v omp >/dev/null; then
+  printf '[ERROR] omp is not installed, or not in PATH. Install it with: bun install -g @oh-my-pi/pi-coding-agent\n' >&2
+  exit 1
+fi
 export OMP_NO_WEBP=1
 $(render_no_proxy_block)
-${guard}OMP_ARGS=(--thinking ${DEFAULT_THINKING_LEVEL} --config "\${QWEN4_OMP_DIR}/local.yml" --extension "\${QWEN4_OMP_DIR}/local-splash.ts")
+OMP_ARGS=(--thinking ${DEFAULT_THINKING_LEVEL} --config "\${QWEN4_OMP_DIR}/local.yml" --extension "\${QWEN4_OMP_DIR}/local-splash.ts")
 MODEL="${OMP_MODEL_REF}"
 OMP_ARGS+=(--model "\${MODEL}")
-unset PI_SMOL_MODEL PI_SLOW_MODEL PI_PLAN_MODEL
+unset PI_SMOL_MODEL PI_SLOW_MODEL PI_PLAN_MODEL PI_CONFIG_FILES QWEN4_CHECK
 if [[ "\${OFFLINE}" == "1" ]]; then
   OMP_ARGS+=(--offline)
 fi
-# omp reads the flags of these commands only after their name.
 case "\${1:-}" in
   help|--help|-h|--version|-v) exec omp "\$@" ;;
-  models|usage) exec omp "\$@" --extension "\${QWEN4_OMP_DIR}/local-splash.ts" ;;
 esac
 # The other omp commands (19.8.6 and 19.8.9) ignore our flags and use your own
 # model. Everything else goes to the agent ("launch"), or its protocol ("acp").
@@ -2792,7 +2912,7 @@ case "\${1:-}" in
   git|grievances|images|img|if-bench|wm-bench|size-bench|install|join|login|mv|plugin|\\
   plugins|predict|ps|say|clip|play|share|secrets|session|setup|shell|zsh|bash|sh|read|\\
   render|render-system|skill|skills|spot|spotlight|ssh|stats|stream|update|tiny-models|\\
-  token|toks|ttsr|worktree|wt|search|q|web-search)
+  token|toks|ttsr|usage|worktree|wt|search|q|web-search)
     printf '[ERROR] "%s" is an omp command: run plain omp for that. To send it as a prompt: omp-qwen4 -p "%s ..."\n' "\$1" "\$1" >&2
     exit 2
     ;;
@@ -2802,30 +2922,42 @@ keep_stdin="\${QWEN4_STDIN:-0}"
 case "\${1:-}" in
   acp) COMMAND=acp; keep_stdin=1; shift ;;
   launch) shift ;;
+  models) COMMAND=models ;;
 esac
+# Only our model, and only the levels it has (omp runs others as the nearest one).
 flag=""
 for arg in "\$@"; do
+  # After -- omp reads everything as the prompt.
+  if [[ "\${arg}" == -- ]]; then break; fi
   # Read --flag=value like --flag value.
   value="\${arg}"
   if [[ "\${arg}" =~ ^(-m|--[a-z-]+)=(.*)\$ ]]; then
     flag="\${BASH_REMATCH[1]}"
     value="\${BASH_REMATCH[2]}"
   fi
-  level=""
-  case "\${flag}" in --model|-m) if [[ "\${value}" == *:* ]]; then level="\${value##*:}"; fi ;; esac
+  if [[ "\${arg}" == --config || "\${flag}" == --config ]]; then
+    printf '[ERROR] omp-qwen4 takes no --config: that file could add other models or bring a request limit back. Edit %s/local.yml, or run plain omp.\n' "\${QWEN4_OMP_DIR}" >&2
+    exit 2
+  fi
+  level=low
   case "\${flag}" in
     --model|-m|--models|--smol|--slow|--plan|--prewalk-into|--plan-yolo-into|--provider|--preset)
-      if [[ "\${flag} \${value}" != "--provider ${OMP_PROVIDER}" && "\${value}" != "\${MODEL}"* || "\${value}" == *,* ]]; then
-        printf '[ERROR] omp-qwen4 uses only %s, not %s %s. For other models run plain omp.\n' "\${MODEL}" "\${flag}" "\${value}" >&2
-        exit 2
-      fi
+      case "\${value}" in
+        "\${MODEL}") ;;
+        "\${MODEL}":*) level="\${value#"\${MODEL}":}" ;;
+        *)
+          printf '[ERROR] omp-qwen4 uses only %s, not %s %s. For other models run plain omp.\n' "\${MODEL}" "\${flag}" "\${value}" >&2
+          exit 2
+          ;;
+      esac
       ;;
     --mode) case "\${value}" in rpc|rpc-ui|acp) keep_stdin=1 ;; esac ;;
     --thinking) level="\${value}" ;;
   esac
   case "\${level}" in
-    [Mm][Ee][Dd][Ii][Uu][Mm]|[Mm][Ii][Nn][Ii][Mm][Aa][Ll])
-      printf '[ERROR] This model has no thinking level "%s" (omp would run it as low). Use low or high.\n' "\${level}" >&2
+    ${levels}) ;;
+    *)
+      printf '[ERROR] No thinking level "%s" here. Use ${allowed}.\n' "\${level}" >&2
       exit 2
       ;;
   esac
@@ -2843,7 +2975,9 @@ fi
 # Stop now if nothing listens on the local port (curl exit 7). A slow or busy
 # server passes.
 splash_url="\${SPLASH_URL:-http://${HOST}:${PORT}}"
-if [[ "\${splash_url}" =~ ^http://(127\.0\.0\.1|localhost)(:[0-9]+)?(/|\$) ]]; then
+if [[ "\${COMMAND}" == models ]]; then
+  : # no server needed
+elif [[ "\${splash_url}" =~ ^http://(127\.0\.0\.1|localhost)(:[0-9]+)?(/|\$) ]]; then
   rc=0
   curl -q --noproxy '127.0.0.1,localhost' -s -o /dev/null --max-time 5 "\${splash_url}" || rc=\$?
   if (( rc == 7 )); then
@@ -2854,41 +2988,53 @@ else
   printf '[ERROR] SPLASH_URL must be http://127.0.0.1:<port>: prompts never leave this Mac. Unset it to use port ${PORT}.\n' >&2
   exit 1
 fi
-# Stop now if omp cannot load the extension: in a terminal it would otherwise
-# start without the local model. "omp models" exits 0 either way, so read its list.
+# Which server does omp really use? Start it once without a prompt ("rpc" mode,
+# empty input): local-splash.ts checks the address and ends omp. Without that
+# answer nothing is sent. It asks no other provider, unlike "omp models".
 CHECK_S=30
-list="\$(mktemp "\${TMPDIR:-/tmp}/omp-qwen4.XXXXXX")"
+seen="\$(mktemp "\${TMPDIR:-/tmp}/omp-qwen4.XXXXXX")"
 check_pid=""
 end_check() {
-  if [[ -n "\${check_pid}" ]]; then kill -9 "\${check_pid}" 2>/dev/null || true; fi
-  rm -f "\${list}"
+  # The check has its own process group, so a wrapper around omp ends as a whole.
+  if [[ -n "\${check_pid}" ]]; then kill -9 -- "-\${check_pid}" "\${check_pid}" 2>/dev/null || true; fi
+  rm -f "\${seen}"
 }
 trap end_check EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
-omp models ${OMP_PROVIDER} --extension "\${QWEN4_OMP_DIR}/local-splash.ts" --json >"\${list}" 2>&1 </dev/null &
-check_pid=\$!
+# bash 3.2 can print "child setpgid" or "Killed" here; neither is a problem.
+{
+  set -m
+  QWEN4_CHECK=1 omp launch "\${OMP_ARGS[@]}" --mode rpc --no-session --no-extensions --no-skills \\
+    --no-rules --no-lsp --no-context-files --no-title --only-mcp none >"\${seen}" 2>&1 </dev/null &
+  check_pid=\$!
+  disown
+  set +m
+} 2>/dev/null
 for (( i = 0; i < CHECK_S * 10; i++ )); do
   kill -0 "\${check_pid}" 2>/dev/null || break
   sleep 0.1
 done
-why=""
 if kill -0 "\${check_pid}" 2>/dev/null; then
-  why="omp did not list its models within \${CHECK_S} s"
-elif ! grep -Fq '"${SERVED_MODEL_ID}"' "\${list}"; then
-  why="\$(grep -m1 -E 'Failed to load|rror' "\${list}" || printf 'omp does not list %s' "\${MODEL}")"
-fi
-if [[ -n "\${why}" ]]; then
-  printf '[ERROR] omp cannot use the local model: %s. Fix: re-run setup-qwen4-local.sh --update-profile.\n' "\${why}" >&2
+  printf '[ERROR] omp did not start within %s s. Try again, and read ~/.omp/logs if it stays so.\n' "\${CHECK_S}" >&2
   exit 1
 fi
-wait "\${check_pid}" 2>/dev/null || true
+if ! ok="\$(grep -m1 '^\[OK\] ' "\${seen}")"; then
+  grep -m1 '^\[ERROR\] ' "\${seen}" >&2 ||
+    printf '[ERROR] omp cannot use the local model: %s. Fix: re-run setup-qwen4-local.sh --update-profile.\n' \\
+      "\$(grep -m1 -E 'Failed to load|rror' "\${seen}" || printf 'it did not load local-splash.ts')" >&2
+  exit 1
+fi
 check_pid=""
-rm -f "\${list}"
+rm -f "\${seen}"
 trap - EXIT INT TERM HUP
-if [[ ! -t 0 ]]; then
-  printf '[INFO] omp stops with an error if the model sends nothing for ${FIRST_EVENT_TIMEOUT_S} s, twice. Then the server is stuck or overloaded: read ~/.local/state/qwen4-splash/splash.log and ~/.omp/logs.\n' >&2
+if [[ "\${COMMAND}" == models ]]; then
+  printf '%s\n' "\${ok#\[OK\] }"
+  exit 0
+fi
+if [[ ! -t 0 || ! -t 1 ]]; then
+  printf '[INFO] If the model sends nothing, omp stops with an error after at most $(( 2 * FIRST_EVENT_TIMEOUT_S / 60 )) minutes (2 tries of ${FIRST_EVENT_TIMEOUT_S} s). Then the server is stuck or overloaded: read ~/.local/state/qwen4-splash/splash.log and ~/.omp/logs.\n' >&2
 fi
 exec omp "\${COMMAND}" "\${OMP_ARGS[@]}" "\$@"
 EOF
@@ -3471,9 +3617,6 @@ main() {
     load_profile_json "${PROFILE_JSON}" "${RESOLVED_PROFILE}"
   fi
   validate_resolved_profile
-  if [[ "${DEFAULT_THINKING_LEVEL}" == medium || "${DEFAULT_THINKING_LEVEL}" == minimal ]]; then
-    log_warn "This model has no thinking level '${DEFAULT_THINKING_LEVEL}': omp runs it as low. Use low or high."
-  fi
   if needs_network; then
     check_tls_env
   fi

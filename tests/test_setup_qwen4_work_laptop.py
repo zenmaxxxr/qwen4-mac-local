@@ -209,7 +209,7 @@ def _recording_omp(fake_bin: Path, log_dir: Path) -> None:
     _write_exe(
         fake_bin / "omp",
         f"""#!/usr/bin/env bash
-if [[ "$1" == models ]]; then echo '{{"id":"local/qwen4-35b-a3b"}}'; exit 0; fi
+if [[ -n "${{QWEN4_CHECK:-}}" ]]; then echo '[OK] splash/local/qwen4-35b-a3b'; exit 0; fi
 printf '%s\\n' "$@" > "{log_dir}/omp-args"
 for v in NO_PROXY no_proxy HTTPS_PROXY SSL_CERT_FILE AWS_PROFILE CLAUDE_CODE_USE_BEDROCK OMP_NO_WEBP; do
   if printenv "$v" >/dev/null 2>&1; then printf '%s=%s\\n' "$v" "$(printenv "$v")"; fi
@@ -266,7 +266,7 @@ BANNED = [
     (r"systemextensionsctl|kextunload|kextload", "system extensions"),
     (r"\btccutil\b", "privacy database"),
     (r"\bpkill\b|\bkillall\b", "killing other processes"),
-    (r"\bmdatp\b|\bjamf\b\s+\w|FortiClient\w*\s+-", "security tool CLIs"),
+    (r"\bpgrep\b|/Library/(Application Support|Managed Preferences)", "looking for security tools"),
     (
         r"\bsecurity\s+(add-trusted-cert|delete-certificate|remove-trusted-cert|add-certificates)",
         "keychain trust",
@@ -2013,11 +2013,11 @@ def test_xhigh_guard_follows_max_tokens(
         assert f"  {role}: splash/local/qwen4-35b-a3b:{top}\n" in yml
     if xhigh:
         assert 'efforts: ["low", "high", "xhigh"],' in ext
-        assert "xhigh guard" not in launcher
+        assert "    low|high|xhigh|off) ;;\n" in launcher
     else:
         assert 'efforts: ["low", "high"],' in ext
         assert ":xhigh" not in yml
-        assert "xhigh guard" in launcher
+        assert "    low|high|off) ;;\n" in launcher
 
 
 def test_xhigh_default_level_needs_65k_tokens(tmp_path: Path) -> None:
@@ -2701,9 +2701,9 @@ def test_signal_during_download_leaves_no_partial_install(
 def test_doc_covers_work_laptop_items() -> None:
     doc = DOC.read_text(encoding="utf-8")
     for word in (
-        "Jamf",
-        "FortiClient",
-        "Defender",
+        "Device management",
+        "VPN or web filter",
+        "Endpoint protection",
         "Bedrock",
         "HTTPS_PROXY",
         "SSL_CERT_FILE",
@@ -2847,7 +2847,7 @@ def test_no_proxy_routing_matches_the_plain_shell(
     _write_exe(
         _fakebin(env) / "omp",
         "#!/usr/bin/env bash\n"
-        """if [[ "$1" == models ]]; then echo '{"id":"local/qwen4-35b-a3b"}'; exit 0; fi\n"""
+        """if [[ -n "${QWEN4_CHECK:-}" ]]; then echo '[OK] splash/local/qwen4-35b-a3b'; exit 0; fi\n"""
         f'exec "{sys.executable}" -I -c "{code}"\n',
     )
     run_env = dict(env, HTTPS_PROXY="http://proxy.corp.invalid:3128")
