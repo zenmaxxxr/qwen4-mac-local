@@ -21,7 +21,7 @@ Preview every action first. The dry run writes nothing. It shows each file it wo
 ./scripts/setup-qwen4-local.sh --dry-run
 ```
 
-Run the installer as your own user. Do not use `sudo`: the script needs no admin rights, and its files and weights go in your home folder. It picks the `36gb` or `48gb` profile from your RAM. On a busy 36 GB laptop (Chrome, Slack, Zoom and Docker open), pass `--profile 36gb-tight` (see [36gb-tight](#36gb-tight-busy-work-laptop-under-20-gib-for-splash)):
+Run the installer as your own user. Do not use `sudo`: the script needs no admin rights, and its files and weights go in your home folder. It picks the `36gb-tight` profile below 46 GB of RAM (see [36gb-tight](#36gb-tight-busy-work-laptop-under-20-gib-for-splash)) and `48gb` from there. With few other apps open on a 36 GB Mac, you can pass `--profile 36gb`:
 
 ```bash
 ./scripts/setup-qwen4-local.sh
@@ -187,7 +187,8 @@ The built-in profiles are the proven qwen4 winning profile (v1, 2026-12-21, sche
 |---|---|---|
 | Context window (`--max-context`) | `262144` (256K) | `524288` (512K) |
 | Output tokens (omp `maxTokens`) | `32768` | `65536` |
-| Server and client concurrency | `1` | `4` |
+| Server concurrency (`--max-concurrent-requests`) | `1` | `4` |
+| omp wait for the first token (`streamFirstEventTimeoutSeconds`) | `600` | `900` |
 | Subagent concurrency (`task.maxConcurrency`) | `1` | `3` |
 | KV cache / activations (`--kv-format` / `--activations`) | `int8` / `auto` | `int8` / `auto` |
 | PLE file cache (`--ple-file-cache`) | `on` | `auto` |
@@ -205,10 +206,11 @@ The built-in profiles are the proven qwen4 winning profile (v1, 2026-12-21, sche
 - `--decode-gap 5000` stays only in `36gb-tight`: the wave2 run measured -40.8% max TTFT at c=4 under the full v2 flag set, and the paired bench did not re-measure the tight mode.
 - The script keeps its own port (`18096`) and idle release (`10m`). It does not take the eval port or `--idle-release off` from the eval file.
 - **xhigh guard:** `xhigh` needs `maxTokens >= 65536`. On the `36gb` profiles the extension does not offer `xhigh`, and `omp-qwen4 --thinking xhigh` stops with an error. Use `high`.
+- **Thinking levels:** `low`, `high` and `off` (`xhigh` on `48gb`). The model has no `medium`: omp would run it as `low` and Splash as `high`, so `omp-qwen4 --thinking medium` stops with an error.
 
 ### 36gb-tight (busy work laptop, under 20 GiB for Splash)
 
-On a 36 GB Mac that runs Chrome, Slack, Zoom and Docker at the same time, use:
+The default below 46 GB of RAM, for a 36 GB Mac that runs Chrome, Slack, Zoom and Docker at the same time:
 
 ```bash
 ./scripts/setup-qwen4-local.sh --profile 36gb-tight
@@ -287,7 +289,33 @@ qwen4-splash-stop
 - **Splash exited before ready:** read `~/.local/state/qwen4-splash/splash.log`.
 - **"not in the pinned manifest":** move the named extra file out of the model folder, then run again.
 - **"xhigh needs max_tokens >= 65536":** use `--thinking high` on the `36gb` profile.
-- **omp cannot find `local/splash_35b`:** start omp with `omp-qwen4`. It loads `~/.config/qwen4-splash/omp/local-splash.ts` and `~/.config/qwen4-splash/omp/local.yml`.
+- **omp cannot find `splash/local/qwen4-35b-a3b`** (`local/splash_35b` in earlier versions): start omp with `omp-qwen4`. It loads `~/.config/qwen4-splash/omp/local-splash.ts` and `~/.config/qwen4-splash/omp/local.yml`.
+
+### omp-qwen4 hangs at Working
+
+Earlier versions wrote a request limit (`maxInFlightRequests.local`, `1` on the `36gb` profile) into the generated omp overlay. Each request took one slot in omp and then asked for a second one, so with a limit of 1 omp waited on itself: it printed `Working...` and sent nothing. A limit of 4 did the same once 4 requests overlapped. The overlay now sets no limit (Splash queues requests itself), and the extension only describes the model: omp's own client sends the requests, once. The model is now called `splash/local/qwen4-35b-a3b`.
+
+Check whether a run was hit (any number above 0 means yes):
+
+```bash
+grep -c "in-flight limit blocked" ~/.omp/logs/*.log
+```
+
+Update, then try it:
+
+```bash
+git -C ~/qwen4-mac-local pull
+bash ~/qwen4-mac-local/scripts/setup-qwen4-local.sh --update-profile
+grep maxInFlightRequests ~/.config/qwen4-splash/omp/local.yml   # prints nothing
+qwen4-splash-start
+omp-qwen4 -p "Reply with ok"
+```
+
+The update backs up the old `local.yml` and `local-splash.ts` first and lists what it replaced. If you edited `local.yml` and removed its marker line, the script leaves it alone and prints the one command that updates it.
+
+`omp-qwen4` uses only the local model and stops with an error when no server answers. For other models and other omp commands (`config`, `update`, `commit` and so on), run plain `omp`; `omp-qwen4` refuses them, except `models`, `usage` and `acp`.
+
+**Piped input:** a file works as usual (`omp-qwen4 -p < prompt.txt`). A pipe is ignored, with a note, because omp waits forever on a pipe that its writer never closes. To send a pipe, set the switch: `git diff | QWEN4_STDIN=1 omp-qwen4 -p "Review this"`.
 
 ## Uninstall
 

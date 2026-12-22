@@ -347,7 +347,8 @@ def test_model_dir_normalization_and_injection_rejection(tmp_path: Path) -> None
 @pytest.mark.parametrize(
     ("ram_gib", "cli_profile", "expected_profile", "expected_ctx", "expected_inflight"),
     [
-        (36, "auto", "36gb", "262144", "1"),
+        (36, "auto", "36gb-tight", "262144", "4"),
+        (36, "36gb", "36gb", "262144", "1"),
         (48, "auto", "48gb", "524288", "4"),
         (64, "36gb", "36gb", "262144", "1"),
         (48, "48gb", "48gb", "524288", "4"),
@@ -367,7 +368,8 @@ def test_dry_run_profiles(
     assert "DRY-RUN PLAN" in res.stdout
     assert f"Profile               : {expected_profile}" in res.stdout
     assert f"--max-context {expected_ctx}" in res.stdout
-    assert f"maxInFlightRequests.local={expected_inflight}" in res.stdout
+    assert f"--max-concurrent-requests {expected_inflight} " in res.stdout
+    assert "maxInFlightRequests=none" in res.stdout
     assert "127.0.0.1:18096" in res.stdout
     assert "0.0.0.0" not in res.stdout
     # Dry-run must not write files or invoke brew/hf
@@ -387,7 +389,7 @@ def test_profile_json_override_and_validation(tmp_path: Path) -> None:
                 "sampling": {"temperature": 0.8, "top_p": 0.9, "top_k": 40},
                 "port": 18100,
                 "profiles": {
-                    "36gb": {
+                    "36gb-tight": {
                         "max_context": 196608,
                         "max_in_flight_requests": 2,
                         "preserve_thinking": False,
@@ -403,7 +405,8 @@ def test_profile_json_override_and_validation(tmp_path: Path) -> None:
     )
     assert res.returncode == 0, res.stderr
     assert "--max-context 196608" in res.stdout
-    assert "maxInFlightRequests.local=2" in res.stdout
+    assert "--max-concurrent-requests 2 " in res.stdout
+    assert "maxInFlightRequests=none" in res.stdout
     assert "defaultThinkingLevel=medium" in res.stdout
     assert "compaction.thresholdTokens=90000" in res.stdout
     assert "keepRecentTokens=16000" in res.stdout
@@ -530,17 +533,20 @@ def test_full_mocked_install_and_generated_files(
 
     ext_txt = ext_ts.read_text(encoding="utf-8")
     assert "http://127.0.0.1:18096/v1" in ext_txt
-    assert 'splash_35b: "local/qwen4-35b-a3b"' in ext_txt
+    assert 'registerProvider("splash"' in ext_txt
+    assert 'id: "local/qwen4-35b-a3b"' in ext_txt
+    assert "import " not in ext_txt.split("export default")[0].replace("imports", "")
+    assert "streamSimple" not in ext_txt
     assert "const PRESERVE_THINKING = true;" in ext_txt
     assert "replayReasoningContent: PRESERVE_THINKING," in ext_txt
     assert f"contextWindow: {expected_ctx}" in ext_txt
     assert "0.0.0.0" not in ext_txt
 
     yml_txt = local_yml.read_text(encoding="utf-8")
-    assert "default: local/splash_35b:high" in yml_txt
+    assert "default: splash/local/qwen4-35b-a3b:high" in yml_txt
     assert "defaultThinkingLevel: high" in yml_txt
     assert 'cacheWarming: "off"' in yml_txt
-    assert f"local: {expected_inflight}" in yml_txt
+    assert "maxInFlightRequests" not in yml_txt
     assert f"maxConcurrency: {expected_task_conc}" in yml_txt
     assert "thresholdTokens: 100000" in yml_txt
     assert "keepRecentTokens: 20000" in yml_txt
@@ -553,7 +559,7 @@ def test_full_mocked_install_and_generated_files(
         'OMP_ARGS=(--thinking high --config "${QWEN4_OMP_DIR}/local.yml"'
         ' --extension "${QWEN4_OMP_DIR}/local-splash.ts")' in omp_txt
     )
-    assert 'exec omp "${OMP_ARGS[@]}" "$@"' in omp_txt
+    assert 'exec omp "${COMMAND}" "${OMP_ARGS[@]}" "$@"' in omp_txt
 
     # Ensure zero hardcoded personal usernames or host home paths in any generated file
     for path in (start_sh, stop_sh, omp_bin, ext_ts, local_yml):

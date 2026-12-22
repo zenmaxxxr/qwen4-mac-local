@@ -35,7 +35,10 @@ PINNED_DRAFT_MODEL_REVISION="${DRAFT_MODEL_REVISION}"
 # Pinned huggingface-hub for the uvx fallback downloader (released 2026-12-04).
 HF_HUB_UVX_SPEC="huggingface-hub==2.6.0"
 SERVED_MODEL_ID="local/qwen4-35b-a3b"
-OMP_MODEL_ID="splash_35b"
+# The omp provider is not named "local", so it never mixes with one of yours.
+OMP_PROVIDER="splash"
+OMP_MODEL_REF="${OMP_PROVIDER}/${SERVED_MODEL_ID}"
+OLD_OMP_MODEL_REF="local/splash_35b"
 SPLASH_FORMULA="incoai/tap/splash"
 MIN_SPLASH_VERSION="1.9.1"
 
@@ -68,6 +71,7 @@ UPDATE_PROFILE=0
 STAGE_DIR=""
 TMP_WRITE=""
 SKIPPED_TARGETS=""
+REPLACED_NOTES=""
 
 # Resolved profile parameters (populated by apply_profile_defaults + load_profile_json)
 RESOLVED_PROFILE=""
@@ -75,8 +79,10 @@ RAM_GIB=0
 AVAIL_SSD_GIB=0
 MAX_CONTEXT=262144
 MAX_TOKENS=32768
+# Splash's --max-concurrent-requests. The omp overlay sets no limit of its own.
 MAX_IN_FLIGHT=1
 TASK_MAX_CONCURRENCY=1
+FIRST_EVENT_TIMEOUT_S=600
 DEFAULT_THINKING_LEVEL="high"
 COMPACTION_THRESHOLD_TOKENS=100000
 KEEP_RECENT_TOKENS=20000
@@ -131,7 +137,7 @@ Usage: setup-qwen4-local.sh [OPTIONS]
   - Base weights : mlx-community/Qwen4-35B-A3B-oQ4e-mtp (public, pinned + sha256)
   - DFlash2 draft: incoai/Qwen4-35B-A3B-DFlash2 (public, pinned + sha256)
   - Engine       : Splash 1.9.1+ (brew install incoai/tap/splash)
-  - Agent client : omp (local/splash_35b -> local/qwen4-35b-a3b)
+  - Agent client : omp (model splash/local/qwen4-35b-a3b)
 
 Options:
   --profile <auto|36gb|36gb-tight|48gb>
@@ -154,8 +160,8 @@ Options:
                                       (calculated, not tested on a 36 GB Mac)
                                 48gb: 512K (524,288) ctx, concurrency 4, --max-memory 34G,
                                       --max-cache-disk 16G, --decode-gap 150
-                              auto picks 48gb on 46 GiB+ RAM, else 36gb; pass
-                              36gb-tight yourself on a busy 36 GB laptop.
+                              auto picks 48gb on 46 GiB+ RAM, else 36gb-tight;
+                              pass 36gb yourself to keep all experts in memory.
   --profile-json <path>       Optional JSON override: flat keys, or a
                                 winning_base_profile.json (schema 1.x or 2.x)
   --update-profile            Re-apply the profile to an existing install: rewrite
@@ -728,7 +734,7 @@ run_preflight() {
     if (( RAM_GIB >= 46 )); then
       RESOLVED_PROFILE="48gb"
     else
-      RESOLVED_PROFILE="36gb"
+      RESOLVED_PROFILE="36gb-tight"
     fi
   else
     RESOLVED_PROFILE="${PROFILE}"
@@ -810,6 +816,9 @@ apply_profile_defaults() {
   VERIFY_ROWS="auto"
   EXPERT_MEMORY=""
   EXPERT_FILE_CACHE=""
+  # Longest wait for the first token of a cold prompt. An 18-core M3 Pro reads
+  # about 700 tok/s: a full 256K context takes about 375 s; 600 adds 60%.
+  FIRST_EVENT_TIMEOUT_S=600
 
   case "${prof}" in
     36gb)
@@ -849,6 +858,8 @@ apply_profile_defaults() {
     48gb)
       MAX_CONTEXT=524288
       MAX_TOKENS=65536
+      # A full 512K context at the same 700 tok/s takes about 750 s.
+      FIRST_EVENT_TIMEOUT_S=900
       MAX_IN_FLIGHT=4
       TASK_MAX_CONCURRENCY=3
       PLE_FILE_CACHE="auto"
@@ -1123,15 +1134,14 @@ def from_winning(doc, section_name):
                     fail(f"omp maxInFlightRequests.local must be an integer, got {local_n!a}.")
                 if local_n > c:
                     fail(f"omp maxInFlightRequests.local {local_n!a} is above Splash --max-concurrent-requests {c!a}.")
-                # The generated omp config writes the Splash concurrency, so
-                # a lower omp value would be silently replaced. Only 36gb-tight
-                # may keep one: its shared omp block stays at 1 while Splash
-                # runs 4.
+                # The generated omp config sets no limit, so a lower omp value
+                # would be silently dropped. Only 36gb-tight may keep one: its
+                # shared omp block stays at 1 while Splash runs 4.
                 if local_n < c and profile_name != "36gb-tight":
                     fail(
                         f"omp maxInFlightRequests.local {local_n!a} is below Splash"
-                        f" --max-concurrent-requests {c!a}; the generated omp config would"
-                        f" use {c!a}. Lower the Splash flag or drop the omp override."
+                        f" --max-concurrent-requests {c!a}; the generated omp config sets no"
+                        " limit. Lower the Splash flag or drop the omp override."
                         " (Only 36gb-tight may keep a lower omp value.)"
                     )
         task = omp.get("task")
@@ -2013,8 +2023,25 @@ sweep_dead_temps() {
   done
 }
 
+# Earlier versions limited omp's requests in local.yml, and their extension made
+# omp wait on itself forever at that limit. Both files are replaced.
+has_request_limit() { grep -q '^ *maxInFlightRequests:' "$1" 2>/dev/null; }
+is_old_overlay() { has_request_limit "$1" || grep -Fq "${OLD_OMP_MODEL_REF}" "$1" 2>/dev/null; }
+is_old_extension() { grep -Fq 'registerProvider("local"' "$1" 2>/dev/null; }
+
+hint_old_overlay() {
+  local f="$1" limit=""
+  if grep -A1 '^ *maxInFlightRequests: *$' "${f}" | grep -Eq '^ +local: *[0-9]+ *$'; then
+    limit="-e '/^ *maxInFlightRequests: *\$/,/^ *local:/d' "
+  elif has_request_limit "${f}"; then
+    log_warn "${f} limits omp's requests. Remove its maxInFlightRequests entry for 'local'."
+  fi
+  log_warn "${f} is from an earlier version, which could make omp hang. To update it (keeps a .bak copy), run:"
+  printf '  sed -i.bak %s-e "s#%s#%s#g" "%s"\n' "${limit}" "${OLD_OMP_MODEL_REF}" "${OMP_MODEL_REF}" "${f}" >&2
+}
+
 install_managed() {
-  local name="$1" target="$2" mode="$3" staged action
+  local name="$1" target="$2" mode="$3" staged action note=""
   staged="${STAGE_DIR}/${name}"
   action="$(classify_target "${target}" "${staged}" "${mode}")"
   case "${action}" in
@@ -2023,9 +2050,15 @@ install_managed() {
       log_info "Created ${target}"
       ;;
     update)
+      if [[ "${name}" == local.yml ]] && is_old_overlay "${target}"; then
+        note="${target}: the old request limit and model name could make omp hang"
+      elif [[ "${name}" == local-splash.ts ]] && is_old_extension "${target}"; then
+        note="${target}: the old extension could make omp wait on itself"
+      fi
       backup_file "${target}"
       atomic_write "${staged}" "${target}" "${mode}"
       log_info "Updated ${target}"
+      if [[ -n "${note}" ]]; then REPLACED_NOTES+="${note}"$'\n'; fi
       ;;
     unchanged)
       log_info "Unchanged ${target}"
@@ -2035,6 +2068,9 @@ install_managed() {
       atomic_write "${staged}" "${PENDING_DIR}/${name}" "${mode}"
       SKIPPED_TARGETS+="${target}|${PENDING_DIR}/${name}"$'\n'
       log_warn "Left ${target} untouched ($(skip_reason "${action}")). Proposed copy: ${PENDING_DIR}/${name}"
+      if [[ "${name}" == local.yml && -f "${target}" ]] && is_old_overlay "${target}"; then
+        hint_old_overlay "${target}"
+      fi
       ;;
     *)
       die "Internal error: unknown action '${action}' for ${target}"
@@ -2499,9 +2535,8 @@ render_omp_extension() {
   cat <<EOF
 // Portable omp extension for local Splash 1.9.1 (loopback 127.0.0.1:${PORT}).
 // Generated by setup-qwen4-local.sh (profile: ${RESOLVED_PROFILE}).
-// Loaded only by omp-qwen4 (--extension), never from ~/.omp/agent/extensions,
-// so it does not replace any other omp provider named "local".
-import { streamSimple } from "@oh-my-pi/pi-ai";
+// Loaded only by omp-qwen4 (--extension), never from ~/.omp/agent/extensions.
+// Data only: it imports nothing, and omp's own OpenAI client sends the requests.
 
 if (!process.env.OMP_NO_WEBP) {
 	process.env.OMP_NO_WEBP = "1";
@@ -2535,42 +2570,14 @@ const BASE_URL = loopbackBaseUrl(process.env.SPLASH_URL);
 
 const PRESERVE_THINKING = ${PRESERVE_THINKING};
 
-// omp v19.8.6 filters/reclassifies local provider IDs containing "qwen".
-// Expose as local/${OMP_MODEL_ID} and map cleanly on the wire to "${SERVED_MODEL_ID}".
-const WIRE_MODEL_ID: Record<string, string> = {
-	${OMP_MODEL_ID}: "${SERVED_MODEL_ID}",
-};
-
-function wireModelId(id: string | undefined): string | undefined {
-	return id ? (WIRE_MODEL_ID[id] ?? id) : undefined;
-}
-
 export default function localSplash(omp: any) {
-	omp.registerProvider("local", {
+	omp.registerProvider("${OMP_PROVIDER}", {
 		baseUrl: BASE_URL,
-		api: "local-splash-openai",
+		api: "openai-completions",
 		apiKey: "local-splash",
-		streamSimple(model: any, context: any, options: any) {
-			const headers = { ...options?.headers };
-			if (options?.sessionId) {
-				headers.session_id = options.sessionId;
-			}
-			const wire = wireModelId(model?.id) ?? model?.id;
-			const prevOnPayload = options?.onPayload;
-			return streamSimple({ ...model, id: wire, api: "openai-completions" }, context, {
-				...options,
-				headers,
-				onPayload(payload: any) {
-					if (payload && typeof payload === "object" && payload.preserve_thinking === undefined) {
-						payload.preserve_thinking = PRESERVE_THINKING;
-					}
-					return typeof prevOnPayload === "function" ? prevOnPayload(payload) : payload;
-				},
-			});
-		},
 		models: [
 			{
-				id: "${OMP_MODEL_ID}",
+				id: "${SERVED_MODEL_ID}",
 				name: "Qwen4-35B-A3B (Splash 1.9.1 ${KV_FORMAT}, local ${RESOLVED_PROFILE})",
 				reasoning: true,
 				thinking: {
@@ -2592,6 +2599,9 @@ export default function localSplash(omp: any) {
 					// Send earlier reasoning back with each turn, so preserve_thinking has it.
 					replayReasoningContent: PRESERVE_THINKING,
 					maxTokensField: "max_tokens",
+					sessionHeader: "session_id",
+					// Extra fields of every request body.
+					extraBody: { preserve_thinking: PRESERVE_THINKING },
 				},
 			},
 		],
@@ -2614,36 +2624,43 @@ render_omp_config() {
   cat <<EOF
 # Local Qwen4-35B-A3B config for omp (Splash 1.9.1 + DFlash2 + ${KV_FORMAT} KV).
 # Generated by setup-qwen4-local.sh (profile: ${RESOLVED_PROFILE}, loopback ${HOST}:${PORT}).
-# Wire mapping: local/${OMP_MODEL_ID} -> ${SERVED_MODEL_ID} (preserve_thinking: ${PRESERVE_THINKING}).
+# Model: ${OMP_MODEL_REF} (provider "${OMP_PROVIDER}" comes from local-splash.ts).
 # Overlay used only by omp-qwen4 (--config). Your ~/.omp/agent config is not edited.
 
 # xhigh needs max_tokens >= ${XHIGH_MIN_MAX_TOKENS}; this profile has ${MAX_TOKENS}, so the top role effort is ${top}.
 modelRoles:
-  default: local/${OMP_MODEL_ID}:${DEFAULT_THINKING_LEVEL}
-  task: local/${OMP_MODEL_ID}:${DEFAULT_THINKING_LEVEL}
-  smol: local/${OMP_MODEL_ID}:low
-  tiny: local/${OMP_MODEL_ID}:low
-  slow: local/${OMP_MODEL_ID}:${top}
-  plan: local/${OMP_MODEL_ID}:${top}
-  commit: local/${OMP_MODEL_ID}:low
-  advisor: local/${OMP_MODEL_ID}:${top}
+  default: ${OMP_MODEL_REF}:${DEFAULT_THINKING_LEVEL}
+  task: ${OMP_MODEL_REF}:${DEFAULT_THINKING_LEVEL}
+  smol: ${OMP_MODEL_REF}:low
+  tiny: ${OMP_MODEL_REF}:low
+  slow: ${OMP_MODEL_REF}:${top}
+  plan: ${OMP_MODEL_REF}:${top}
+  commit: ${OMP_MODEL_REF}:low
+  advisor: ${OMP_MODEL_REF}:${top}
 
 defaultThinkingLevel: ${DEFAULT_THINKING_LEVEL}
 temperature: ${TEMPERATURE}
 topP: ${TOP_P}
 topK: ${TOP_K}
 
+# This launcher uses the local model only.
+enabledModels:
+  - ${OMP_MODEL_REF}
+
+# No request limit here: Splash queues what is above its own limit.
 providers:
-  autoThinkingMaxEffort: ${DEFAULT_THINKING_LEVEL}
   cacheWarming: "off"
-  streamFirstEventTimeoutSeconds: 300
+  streamFirstEventTimeoutSeconds: ${FIRST_EVENT_TIMEOUT_S}
   streamIdleTimeoutSeconds: 180
-  maxInFlightRequests:
-    local: ${MAX_IN_FLIGHT}
+
+# A silent local server is an error: one more try, and no other model.
+retry:
+  maxRetries: 1
+  modelFallback: false
 
 task:
   agentModelOverrides:
-    task: local/${OMP_MODEL_ID}:${DEFAULT_THINKING_LEVEL}
+    task: ${OMP_MODEL_REF}:${DEFAULT_THINKING_LEVEL}
   maxConcurrency: ${TASK_MAX_CONCURRENCY}
   maxEffort: ${DEFAULT_THINKING_LEVEL}
   # A low-effort parent can still dispatch high-effort subagents.
@@ -2744,13 +2761,122 @@ for f in "\${QWEN4_OMP_DIR}/local.yml" "\${QWEN4_OMP_DIR}/local-splash.ts"; do
     exit 1
   fi
 done
+if grep -Fq "${OLD_OMP_MODEL_REF}" "\${QWEN4_OMP_DIR}/local.yml"; then
+  printf '[ERROR] %s/local.yml still names the old model ${OLD_OMP_MODEL_REF}. Re-run setup-qwen4-local.sh --update-profile: it updates the file, or prints the command that does.\n' "\${QWEN4_OMP_DIR}" >&2
+  exit 1
+fi
 export OMP_NO_WEBP=1
 $(render_no_proxy_block)
 ${guard}OMP_ARGS=(--thinking ${DEFAULT_THINKING_LEVEL} --config "\${QWEN4_OMP_DIR}/local.yml" --extension "\${QWEN4_OMP_DIR}/local-splash.ts")
+MODEL="${OMP_MODEL_REF}"
+OMP_ARGS+=(--model "\${MODEL}")
+unset PI_SMOL_MODEL PI_SLOW_MODEL PI_PLAN_MODEL
 if [[ "\${OFFLINE}" == "1" ]]; then
   OMP_ARGS+=(--offline)
 fi
-exec omp "\${OMP_ARGS[@]}" "\$@"
+# omp reads the flags of these commands only after their name.
+case "\${1:-}" in
+  help|--help|-h|--version|-v) exec omp "\$@" ;;
+  models|usage) exec omp "\$@" --extension "\${QWEN4_OMP_DIR}/local-splash.ts" ;;
+esac
+# The other omp commands (19.8.6 and 19.8.9) ignore our flags and use your own
+# model. Everything else goes to the agent ("launch"), or its protocol ("acp").
+case "\${1:-}" in
+  auth|auth-broker|auth-gateway|agents|anonymize|bench|browser-relay|cleanse|collab|\\
+  commit|completions|__complete|compress|config|debug|dry-balance|find|gc|grep|gallery|\\
+  git|grievances|images|img|if-bench|wm-bench|size-bench|install|join|login|mv|plugin|\\
+  plugins|predict|ps|say|clip|play|share|secrets|session|setup|shell|zsh|bash|sh|read|\\
+  render|render-system|skill|skills|spot|spotlight|ssh|stats|stream|update|tiny-models|\\
+  token|toks|ttsr|worktree|wt|search|q|web-search)
+    printf '[ERROR] "%s" is an omp command: run plain omp for that. To send it as a prompt: omp-qwen4 -p "%s ..."\n' "\$1" "\$1" >&2
+    exit 2
+    ;;
+esac
+COMMAND=launch
+keep_stdin="\${QWEN4_STDIN:-0}"
+case "\${1:-}" in
+  acp) COMMAND=acp; keep_stdin=1; shift ;;
+  launch) shift ;;
+esac
+flag=""
+for arg in "\$@"; do
+  # Read --flag=value like --flag value.
+  value="\${arg}"
+  if [[ "\${arg}" =~ ^(-m|--[a-z-]+)=(.*)\$ ]]; then
+    flag="\${BASH_REMATCH[1]}"
+    value="\${BASH_REMATCH[2]}"
+  fi
+  case "\${flag}" in
+    --model|-m|--models|--smol|--slow|--plan|--prewalk-into|--plan-yolo-into|--provider|--preset)
+      if [[ "\${flag} \${value}" != "--provider ${OMP_PROVIDER}" && "\${value}" != "\${MODEL}"* || "\${value}" == *,* ]]; then
+        printf '[ERROR] omp-qwen4 uses only %s, not %s %s. For other models run plain omp.\n' "\${MODEL}" "\${flag}" "\${value}" >&2
+        exit 2
+      fi
+      ;;
+    --mode) case "\${value}" in rpc|rpc-ui|acp) keep_stdin=1 ;; esac ;;
+  esac
+  flag="\${arg}"
+done
+# Without a terminal omp reads stdin to its end before it starts, so a pipe that
+# a script or an agent leaves open blocks it forever. Only rpc and acp need it.
+# A file always ends, so it stays.
+if [[ ! -t 0 && ! -f /dev/stdin && "\${keep_stdin}" != 1 ]]; then
+  if [[ -p /dev/stdin || -S /dev/stdin ]]; then
+    printf '[INFO] omp-qwen4 ignores piped input. To send it as the prompt, set QWEN4_STDIN=1.\n' >&2
+  fi
+  exec </dev/null
+fi
+# Stop now if nothing listens on the local port (curl exit 7). A slow or busy
+# server passes.
+splash_url="\${SPLASH_URL:-http://${HOST}:${PORT}}"
+if [[ "\${splash_url}" =~ ^http://(127\.0\.0\.1|localhost)(:[0-9]+)?(/|\$) ]]; then
+  rc=0
+  curl -q --noproxy '127.0.0.1,localhost' -s -o /dev/null --max-time 5 "\${splash_url}" || rc=\$?
+  if (( rc == 7 )); then
+    printf '[ERROR] No model server answers at %s. Start it with qwen4-splash-start.\n' "\${splash_url}" >&2
+    exit 1
+  fi
+else
+  printf '[ERROR] SPLASH_URL must be http://127.0.0.1:<port>: prompts never leave this Mac. Unset it to use port ${PORT}.\n' >&2
+  exit 1
+fi
+# Stop now if omp cannot load the extension: in a terminal it would otherwise
+# start without the local model. "omp models" exits 0 either way, so read its list.
+CHECK_S=30
+list="\$(mktemp "\${TMPDIR:-/tmp}/omp-qwen4.XXXXXX")"
+check_pid=""
+end_check() {
+  if [[ -n "\${check_pid}" ]]; then kill -9 "\${check_pid}" 2>/dev/null || true; fi
+  rm -f "\${list}"
+}
+trap end_check EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+omp models ${OMP_PROVIDER} --extension "\${QWEN4_OMP_DIR}/local-splash.ts" --json >"\${list}" 2>&1 </dev/null &
+check_pid=\$!
+for (( i = 0; i < CHECK_S * 10; i++ )); do
+  kill -0 "\${check_pid}" 2>/dev/null || break
+  sleep 0.1
+done
+why=""
+if kill -0 "\${check_pid}" 2>/dev/null; then
+  why="omp did not list its models within \${CHECK_S} s"
+elif ! grep -Fq '"${SERVED_MODEL_ID}"' "\${list}"; then
+  why="\$(grep -m1 -E 'Failed to load|rror' "\${list}" || printf 'omp does not list %s' "\${MODEL}")"
+fi
+if [[ -n "\${why}" ]]; then
+  printf '[ERROR] omp cannot use the local model: %s. Fix: re-run setup-qwen4-local.sh --update-profile.\n' "\${why}" >&2
+  exit 1
+fi
+wait "\${check_pid}" 2>/dev/null || true
+check_pid=""
+rm -f "\${list}"
+trap - EXIT INT TERM HUP
+if [[ ! -t 0 ]]; then
+  printf '[INFO] omp stops with an error if the model sends nothing for ${FIRST_EVENT_TIMEOUT_S} s, twice. Then the server is stuck or overloaded: read ~/.local/state/qwen4-splash/splash.log and ~/.omp/logs.\n' >&2
+fi
+exec omp "\${COMMAND}" "\${OMP_ARGS[@]}" "\$@"
 EOF
 }
 
@@ -2808,12 +2934,12 @@ Endpoint              : http://${HOST}:${PORT} (loopback only)
 Base model (public)   : ${BASE_MODEL_REPO} @ ${BASE_MODEL_REVISION} (sha256 pinned, $(manifest_count base) files)
 DFlash2 draft (public): ${DRAFT_MODEL_REPO} @ ${DRAFT_MODEL_REVISION} (sha256 pinned, $(manifest_count draft) files)
 Served wire model ID  : ${SERVED_MODEL_ID}
-omp model ID          : local/${OMP_MODEL_ID} -> ${SERVED_MODEL_ID}
+omp model ID          : ${OMP_MODEL_REF}
 Model directory       : ${MODEL_DIR}
 Splash flags          : --language-only --kv-format ${KV_FORMAT} --activations ${ACTIVATIONS} --no-webui --max-context ${MAX_CONTEXT} --max-concurrent-requests ${MAX_IN_FLIGHT}${opt_flags} --idle-release ${IDLE_RELEASE}
 Persistent cache      : ${cache_status}
 Sampling defaults     : temperature=${TEMPERATURE}, top_p=${TOP_P}, top_k=${TOP_K}
-omp settings          : defaultThinkingLevel=${DEFAULT_THINKING_LEVEL}, maxTokens=${MAX_TOKENS}, top role effort=$(top_thinking_level) (xhigh needs maxTokens >= ${XHIGH_MIN_MAX_TOKENS}), maxInFlightRequests.local=${MAX_IN_FLIGHT}, task.maxConcurrency=${TASK_MAX_CONCURRENCY}, compaction.thresholdTokens=${COMPACTION_THRESHOLD_TOKENS}, keepRecentTokens=${KEEP_RECENT_TOKENS}, preserve_thinking=${PRESERVE_THINKING}
+omp settings          : defaultThinkingLevel=${DEFAULT_THINKING_LEVEL}, maxTokens=${MAX_TOKENS}, top role effort=$(top_thinking_level) (xhigh needs maxTokens >= ${XHIGH_MIN_MAX_TOKENS}), maxInFlightRequests=none (Splash queues), streamFirstEventTimeoutSeconds=${FIRST_EVENT_TIMEOUT_S}, task.maxConcurrency=${TASK_MAX_CONCURRENCY}, compaction.thresholdTokens=${COMPACTION_THRESHOLD_TOKENS}, keepRecentTokens=${KEEP_RECENT_TOKENS}, preserve_thinking=${PRESERVE_THINKING}
 Profile source        : ${PROFILE_SOURCE}
 Splash install        : ${splash_status}
 Weights               : ${weights_status}
@@ -3306,7 +3432,7 @@ main() {
       if [[ "${st_bytes}" =~ ${int_re} ]] && (( st_bytes / 1073741824 >= 46 )); then
         st_prof="48gb"
       else
-        st_prof="36gb"
+        st_prof="36gb-tight"
       fi
     fi
     apply_profile_defaults "${st_prof}"
@@ -3388,6 +3514,11 @@ Next steps:
   4. Launch omp   : omp-qwen4
   5. Stop Splash  : qwen4-splash-stop
 EOF
+  fi
+
+  if [[ -n "${REPLACED_NOTES}" ]]; then
+    printf '\nReplaced (old copies are in %s):\n' "${BACKUP_DIR}"
+    printf '%s' "${REPLACED_NOTES}" | sed 's/^/  /'
   fi
 
   if [[ -n "${SKIPPED_TARGETS}" ]]; then

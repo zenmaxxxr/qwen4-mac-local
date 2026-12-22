@@ -209,6 +209,7 @@ def _recording_omp(fake_bin: Path, log_dir: Path) -> None:
     _write_exe(
         fake_bin / "omp",
         f"""#!/usr/bin/env bash
+if [[ "$1" == models ]]; then echo '{{"id":"local/qwen4-35b-a3b"}}'; exit 0; fi
 printf '%s\\n' "$@" > "{log_dir}/omp-args"
 for v in NO_PROXY no_proxy HTTPS_PROXY SSL_CERT_FILE AWS_PROFILE CLAUDE_CODE_USE_BEDROCK OMP_NO_WEBP; do
   if printenv "$v" >/dev/null 2>&1; then printf '%s=%s\\n' "$v" "$(printenv "$v")"; fi
@@ -1549,9 +1550,9 @@ def test_start_script_adopts_every_winning_splash_flag(
     assert "replayReasoningContent: PRESERVE_THINKING," in ext
     assert f"thresholdTokens: {omp['compaction']['thresholdTokens']}" in yml
     assert f"keepRecentTokens: {omp['compaction']['keepRecentTokens']}" in yml
-    # omp's local in-flight follows Splash's concurrency: the tight variant
-    # streams experts at c=4 while its shared omp block keeps task conc at 1.
-    assert f"local: {splash_c}" in yml
+    # Splash limits the requests; a limit in omp as well could make omp hang.
+    assert f'--max-concurrent-requests "{splash_c}"' in start
+    assert "maxInFlightRequests:" not in yml
     assert f"maxConcurrency: {omp['task']['maxConcurrency']}" in yml
 
 
@@ -2009,12 +2010,12 @@ def test_xhigh_guard_follows_max_tokens(
     )
     top = "xhigh" if xhigh else "high"
     for role in ("slow", "plan", "advisor"):
-        assert f"  {role}: local/splash_35b:{top}\n" in yml
+        assert f"  {role}: splash/local/qwen4-35b-a3b:{top}\n" in yml
     if xhigh:
-        assert 'efforts: ["low", "medium", "high", "xhigh"],' in ext
+        assert 'efforts: ["low", "high", "xhigh"],' in ext
         assert "xhigh guard" not in launcher
     else:
-        assert 'efforts: ["low", "medium", "high"],' in ext
+        assert 'efforts: ["low", "high"],' in ext
         assert ":xhigh" not in yml
         assert "xhigh guard" in launcher
 
@@ -2039,24 +2040,24 @@ def test_xhigh_default_level_needs_65k_tokens(tmp_path: Path) -> None:
 LAUNCHER_XHIGH = [
     (["--thinking", "xhigh"], True),
     (["--thinking=xhigh"], True),
-    (["--model", "local/splash_35b:xhigh"], True),
-    (["--model=local/splash_35b:xhigh"], True),
-    (["-m", "local/splash_35b:xhigh"], True),
+    (["--model", "splash/local/qwen4-35b-a3b:xhigh"], True),
+    (["--model=splash/local/qwen4-35b-a3b:xhigh"], True),
+    (["-m", "splash/local/qwen4-35b-a3b:xhigh"], True),
     (["-p", "--thinking", "xhigh"], True),
     # Breaker 2 P3-7: other spellings
     (["--thinking", "XHIGH"], True),
     (["--thinking=XHigh"], True),
-    (["-m=local/splash_35b:xhigh"], True),
-    (["-m", "local/splash_35b:XHIGH"], True),
+    (["-m=splash/local/qwen4-35b-a3b:xhigh"], True),
+    (["-m", "splash/local/qwen4-35b-a3b:XHIGH"], True),
     # Review: a prompt that only mentions a flag is not that flag
     (["-p", "avoid --thinking=xhigh"], False),
-    (["-p", "use -m=local/splash_35b:xhigh"], False),
+    (["-p", "use -m=splash/local/qwen4-35b-a3b:xhigh"], False),
     (["-p", "say --model x:xhigh"], False),
     (["--thinking", "high", "xhigh"], False),
     (["--thinking", "high"], False),
-    (["--model", "local/splash_35b:high"], False),
+    (["--model", "splash/local/qwen4-35b-a3b:high"], False),
     (["explain", "xhigh"], False),
-    (["say", "a:xhigh"], False),
+    (["tell", "a:xhigh"], False),
     ([], False),
 ]
 
@@ -2259,7 +2260,8 @@ def test_update_profile_says_which_overrides_it_drops(tmp_path: Path) -> None:
     script = _patched_script(tmp_path)
     pj = tmp_path / "fallback.json"
     pj.write_text(json.dumps({"kv_format": "nvfp4", "max_memory": "24G"}), encoding="utf-8")
-    assert _run(["--profile-json", str(pj)], env, script=script).returncode == 0
+    first = ["--profile", "36gb", "--profile-json", str(pj)]
+    assert _run(first, env, script=script).returncode == 0
     # Same file again: nothing to report, the values stay.
     same = _run(["--update-profile", "--profile-json", str(pj)], env, script=script)
     assert same.returncode == 0, _out(same)
@@ -2844,7 +2846,9 @@ def test_no_proxy_routing_matches_the_plain_shell(
     )
     _write_exe(
         _fakebin(env) / "omp",
-        f'#!/usr/bin/env bash\nexec "{sys.executable}" -I -c "{code}"\n',
+        "#!/usr/bin/env bash\n"
+        """if [[ "$1" == models ]]; then echo '{"id":"local/qwen4-35b-a3b"}'; exit 0; fi\n"""
+        f'exec "{sys.executable}" -I -c "{code}"\n',
     )
     run_env = dict(env, HTTPS_PROXY="http://proxy.corp.invalid:3128")
     for k, v in (("NO_PROXY", upper), ("no_proxy", lower)):
@@ -3991,12 +3995,12 @@ def test_omp_in_flight_requests_checked(
 
 def test_tight_keeps_lower_omp_in_flight(tmp_path: Path) -> None:
     """S5: 36gb-tight may keep a lower omp value (its shared omp block stays
-    at 1 while Splash runs 4); the generated yml follows Splash's concurrency."""
+    at 1 while Splash runs 4); the generated yml sets no limit."""
     env, home, _ = _make_fake_env(tmp_path, ram_gib=36, has_splash=True)
     res = _run(["--profile", "36gb-tight", "--skip-download"], env)
     assert res.returncode == 0, _out(res)
     yml = _managed(home)["local.yml"].read_text(encoding="utf-8")
-    assert "local: 4" in yml
+    assert "maxInFlightRequests" not in yml
 
 
 @pytest.mark.parametrize(("profile", "ram"), [("36gb", 36), ("48gb", 48)])
