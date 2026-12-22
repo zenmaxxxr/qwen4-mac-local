@@ -21,7 +21,7 @@ Preview every action first. The dry run writes nothing. It shows each file it wo
 ./scripts/setup-qwen4-local.sh --dry-run
 ```
 
-Run the installer as your own user. Do not use `sudo`: the script needs no admin rights, and its files and weights go in your home folder. It picks the `36gb` or `48gb` profile from your RAM. On a busy 36 GB laptop (Chrome, Slack, Zoom and Docker open), pass `--profile 36gb-tight` (see [36gb-tight](#36gb-tight-busy-work-laptop-under-20-gib-for-splash)):
+Run the installer as your own user. Do not use `sudo`: the script needs no admin rights, and its files and weights go in your home folder. It picks the `36gb-tight` profile below 46 GB of RAM (see [36gb-tight](#36gb-tight-busy-work-laptop-under-20-gib-for-splash)) and `48gb` from there. With few other apps open on a 36 GB Mac, you can pass `--profile 36gb`:
 
 ```bash
 ./scripts/setup-qwen4-local.sh
@@ -70,9 +70,9 @@ The script only coexists with company security tools. It never disables, bypasse
 
 | Tool or policy | What the script does | What the script never does | If it blocks you |
 |---|---|---|---|
-| **Jamf** (MDM, Self Service) | Runs as your user. Writes only in `~/.local/bin`, `~/.config/qwen4-splash`, `~/.local/state/qwen4-splash` and the model folder. | Uses admin rights, changes or removes profiles, adds launchd items, cron jobs or login items, changes system settings. | Ask IT for Homebrew, the Command Line Tools or Splash through Self Service. |
-| **FortiClient** (VPN, web filter, TLS inspection) | Downloads use your `HTTPS_PROXY` / `NO_PROXY` and your company CA (`SSL_CERT_FILE` / `REQUESTS_CA_BUNDLE`) as they are. The launchers put `127.0.0.1,localhost` first in `NO_PROXY` and `no_proxy`, so local calls do not go to the proxy. Each one keeps your own hosts (an unset one takes the other's value), and `*` stays `*`. | Turns off TLS checks, unsets or changes proxy settings for other hosts, changes network or firewall settings. | Ask IT to allow `huggingface.co` and the Hugging Face download CDN, or to give you the company CA bundle. Or use `--offline` with weights that IT gives you. |
-| **Microsoft Defender** (antivirus, EDR) | Leaves Defender alone. Splash runs as a normal user process that Defender can see. | Stops, pauses or excludes Defender, removes quarantine flags, hides files or processes, looks for Defender. | If Defender quarantines Splash, ask IT. Do not work around it. |
+| **Device management** (your company's MDM, self-service app store) | Runs as your user. Writes only in `~/.local/bin`, `~/.config/qwen4-splash`, `~/.local/state/qwen4-splash` and the model folder. | Uses admin rights, changes or removes profiles, adds launchd items, cron jobs or login items, changes system settings. | Ask IT for Homebrew, the Command Line Tools or Splash through your company's self-service app store. |
+| **VPN or web filter** (also TLS inspection) | Downloads use your `HTTPS_PROXY` / `NO_PROXY` and your company CA (`SSL_CERT_FILE` / `REQUESTS_CA_BUNDLE`) as they are. The launchers put `127.0.0.1,localhost` first in `NO_PROXY` and `no_proxy`, so local calls do not go to the proxy. Each one keeps your own hosts (an unset one takes the other's value), and `*` stays `*`. | Turns off TLS checks, unsets or changes proxy settings for other hosts, changes network or firewall settings. | Ask IT to allow `huggingface.co` and the Hugging Face download CDN, or to give you the company CA bundle. Or use `--offline` with weights that IT gives you. |
+| **Endpoint protection** (antivirus, EDR) | Leaves it alone. Splash runs as a normal user process that it can see. | Stops, pauses or excludes it, removes quarantine flags, hides files or processes, looks for it. | If it quarantines Splash, ask IT. Do not work around it. |
 | **Certificates and keychain** | Reads the CA bundle path that you set. | Adds, removes or trusts certificates. | Ask IT for the CA bundle file. |
 | **Company telemetry** | The omp overlay has no telemetry keys, so a company OTLP export in your omp config stays on. | Turns off telemetry or audit exports. | Not applicable. |
 | **AWS Bedrock, Claude Code, omp** | `omp-qwen4` passes `AWS_PROFILE`, `CLAUDE_CODE_USE_BEDROCK` and the proxy settings through unchanged. Plain `omp` keeps working as before. | Reads or writes the AWS config and credentials, the Claude settings or `~/.omp/agent/config.yml`. | Not applicable. |
@@ -187,7 +187,8 @@ The built-in profiles are the proven qwen4 winning profile (v1, 2026-12-21, sche
 |---|---|---|
 | Context window (`--max-context`) | `262144` (256K) | `524288` (512K) |
 | Output tokens (omp `maxTokens`) | `32768` | `65536` |
-| Server and client concurrency | `1` | `4` |
+| Server concurrency (`--max-concurrent-requests`) | `1` | `4` |
+| omp wait for the first token (`streamFirstEventTimeoutSeconds`) | `600` | `900` |
 | Subagent concurrency (`task.maxConcurrency`) | `1` | `3` |
 | KV cache / activations (`--kv-format` / `--activations`) | `int8` / `auto` | `int8` / `auto` |
 | PLE file cache (`--ple-file-cache`) | `on` | `auto` |
@@ -205,10 +206,11 @@ The built-in profiles are the proven qwen4 winning profile (v1, 2026-12-21, sche
 - `--decode-gap 5000` stays only in `36gb-tight`: the wave2 run measured -40.8% max TTFT at c=4 under the full v2 flag set, and the paired bench did not re-measure the tight mode.
 - The script keeps its own port (`18096`) and idle release (`10m`). It does not take the eval port or `--idle-release off` from the eval file.
 - **xhigh guard:** `xhigh` needs `maxTokens >= 65536`. On the `36gb` profiles the extension does not offer `xhigh`, and `omp-qwen4 --thinking xhigh` stops with an error. Use `high`.
+- **Thinking levels:** `low`, `high` and `off` (`xhigh` on `48gb`). `omp-qwen4` refuses every other level, because omp would quietly run a nearby one: `medium`, for example, as `low`.
 
 ### 36gb-tight (busy work laptop, under 20 GiB for Splash)
 
-On a 36 GB Mac that runs Chrome, Slack, Zoom and Docker at the same time, use:
+The default below 46 GB of RAM, for a 36 GB Mac that runs Chrome, Slack, Zoom and Docker at the same time:
 
 ```bash
 ./scripts/setup-qwen4-local.sh --profile 36gb-tight
@@ -287,7 +289,37 @@ qwen4-splash-stop
 - **Splash exited before ready:** read `~/.local/state/qwen4-splash/splash.log`.
 - **"not in the pinned manifest":** move the named extra file out of the model folder, then run again.
 - **"xhigh needs max_tokens >= 65536":** use `--thinking high` on the `36gb` profile.
-- **omp cannot find `local/splash_35b`:** start omp with `omp-qwen4`. It loads `~/.config/qwen4-splash/omp/local-splash.ts` and `~/.config/qwen4-splash/omp/local.yml`.
+- **omp cannot find `splash/local/qwen4-35b-a3b`** (`local/splash_35b` in earlier versions): start omp with `omp-qwen4`. It loads `~/.config/qwen4-splash/omp/local-splash.ts` and `~/.config/qwen4-splash/omp/local.yml`.
+
+### omp-qwen4 hangs at Working
+
+Earlier versions wrote a request limit (`maxInFlightRequests.local`, `1` on the `36gb` profile) into the generated omp overlay. Each request took one slot in omp and then asked for a second one, so with a limit of 1 omp waited on itself: it printed `Working...` and sent nothing. A limit of 4 did the same once 4 requests overlapped. The overlay now sets no limit (Splash queues requests itself), and the extension only describes the model and checks the address: omp's own client sends the requests, once. omp's wait for the first token (600 s, 900 s on `48gb`) also runs while a request waits in Splash's queue: on `36gb`, which runs one request at a time, long turns behind each other can end in a timeout error although the server is healthy. That is an error, not a hang; `36gb-tight` runs up to 4 requests side by side. The model is now called `splash/local/qwen4-35b-a3b`.
+
+Check whether a run was hit (any number above 0 means yes):
+
+```bash
+grep -c "in-flight limit blocked" ~/.omp/logs/*.log
+```
+
+Update, then try it:
+
+```bash
+git -C ~/qwen4-mac-local pull
+bash ~/qwen4-mac-local/scripts/setup-qwen4-local.sh --update-profile
+grep maxInFlightRequests ~/.config/qwen4-splash/omp/local.yml   # prints nothing
+qwen4-splash-start
+omp-qwen4 -p "Reply with ok"
+```
+
+The update backs up the old `local.yml` and `local-splash.ts` first and lists what it replaced. If you edited `local.yml` and removed its marker line, the script leaves it alone and prints the one command that updates it, or says what to change by hand. Limits for other providers stay.
+
+`omp-qwen4` uses only the local model and stops with an error when no server answers. For other models and other omp commands (`config`, `update`, `commit` and so on), run plain `omp`; `omp-qwen4` refuses them, except `acp` and `models` (which prints the model and the address it would use). It also refuses `--config` and ignores `PI_CONFIG_FILES`: change its own `local.yml` instead.
+
+**Where prompts go:** before each start, and again before each request, `omp-qwen4` checks that omp uses the server at `127.0.0.1`. If not, it stops and sends nothing. The usual cause is a provider named `splash` in your own `~/.omp/agent/models.yml`: rename it there. Side jobs of omp (titles, compaction, sub-agents, describing an attached image) can only pick the local model too; it reads text only, so an attached image is not described. omp's web tools still work: a search query or a page address the model asks for goes to the internet. omp's memory is off in the `local.yml` that setup writes, because it can send the conversation to another server (if you keep an edited `local.yml`, setup prints the lines to add); plain `omp` keeps your setting. Three more omp features are outside these checks. `/live` voice and the cloud actions of `security_scan` need a separate cloud login. Telemetry is sent if `OTEL_*` names in your environment or a `.env` file turn it on, and it includes message text if its content option is set. The check does not wait for other providers, so a network that blocks them does not matter.
+
+**A silent server:** omp waits for the first token (600 s, 900 s on `48gb`), tries once more, then ends with an error: after at most 20 minutes, or 30 on `48gb`. With `-p`, a reply without any text is an error too.
+
+**Piped input:** a file works as usual (`omp-qwen4 -p < prompt.txt`). A pipe is ignored, with a note, because omp waits forever on a pipe that its writer never closes. To send a pipe, set the switch: `git diff | QWEN4_STDIN=1 omp-qwen4 -p "Review this"`.
 
 ## Uninstall
 
