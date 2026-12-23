@@ -57,6 +57,12 @@ Both take `glimmer`, `thinkingcap`, `36gb-tight` or a name from [`profiles/work-
 HOME=~/.cache/qwen4-get bash ~/qwen4-mac-local/scripts/setup-qwen4-local.sh --profile 36gb-tight --model-dir ~/local-llm-lab/models
 ```
 
+Splash also needs the tokenizer of Qwen4 (24 MB). It gets that by itself when `36gb-tight` is installed and starts online. The test never goes online, so on a Mac where that setup never ran, get it once:
+
+```bash
+uvx --from huggingface-hub==2.6.0 hf download Qwen/Qwen4-35B-A3B --revision c93e56b88723044caa5fb44d752795e41f7a0cc8 --include "tokenizer-compat/*"
+```
+
 ## What it does, and what it does not
 
 | | |

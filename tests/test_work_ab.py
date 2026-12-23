@@ -700,6 +700,15 @@ for role in ("user", "assistant"):
 """.replace("CANARYTEXT", f"{USER} {HOST} {PRODUCT}")
 
 
+NEEDS_TOKENIZER = """
+if any("Qwen4-35B-A3B-oQ4e-mtp" in x for x in argv):
+    hub = Path(os.environ.get("HF_HUB_CACHE") or Path(os.environ["HOME"]) / ".cache/huggingface/hub")
+    if not list(hub.glob("models--Qwen--Qwen4-35B-A3B/snapshots/*/tokenizer-compat/tokenizer.json")):
+        print("[ERROR] no tokenizer in", Path(argv[argv.index("--model-dir") + 1]), flush=True)
+        sys.exit(1)
+"""
+
+
 class Desk(Laptop):
     """The pretend laptop with the files of both models, an installed setup, and work-ab.py."""
 
@@ -715,6 +724,14 @@ class Desk(Laptop):
         (self.repo / "profiles").mkdir()
         (self.repo / "profiles" / CONFIG.name).write_bytes(CONFIG.read_bytes())
         (self.state / "omp.py").write_text(FAKE_OMP)
+        self.tokenizer = self.home / ".cache/huggingface/hub/models--Qwen--Qwen4-35B-A3B/snapshots/c9/tokenizer-compat/tokenizer.json"
+        self.tokenizer.parent.mkdir(parents=True)
+        self.tokenizer.write_text("{}")
+        # As the real one: Qwen4 does not start without its tokenizer from the Hugging Face cache.
+        engine = (self.state / "engine.py").read_text()
+        line = "child = None\n"
+        assert engine.count(line) == 1
+        (self.state / "engine.py").write_text(engine.replace(line, NEEDS_TOKENIZER + line))
         self.set(**{"solutions.json": json.dumps({t.prompt: [t.id, solution(t.id, t.files)] for t in wt.ALL})})
         self.other = subprocess.Popen(["/bin/sleep", "300"], start_new_session=True)
         self.listener = socket.create_server(("127.0.0.1", 0))
@@ -1121,6 +1138,53 @@ def test_a_server_that_runs_is_left_alone(desk: Desk) -> None:
         res = desk.ab("run")
         assert res.returncode == 1 and "the installed server is running" in res.stderr
     assert not desk.lines("loads") and not desk.work.exists()
+
+
+def test_a_missing_tokenizer_is_named_before_anything_starts(desk: Desk) -> None:
+    desk.tokenizer.unlink()
+    res = desk.ab("run")
+    assert res.returncode == 1 and "tokenizer of Qwen4 is not on this Mac" in res.stderr
+    assert not desk.lines("loads") and not desk.work.exists()
+    assert "--include \"tokenizer-compat/*\"" in DOC.read_text()
+
+
+@pytest.mark.parametrize("name", ["HF_HUB_CACHE", "HF_HOME"])
+def test_the_hugging_face_cache_can_be_elsewhere(name: str, tmp_path: Path, monkeypatch) -> None:
+    for other in ("HF_HUB_CACHE", "HF_HOME"):
+        monkeypatch.delenv(other, raising=False)
+    monkeypatch.setattr(sc, "home", lambda: tmp_path)
+    assert ab.hub_cache() == tmp_path / ".cache/huggingface/hub" and ab.no_tokenizer()
+    monkeypatch.setenv(name, str(tmp_path / "x"))
+    hub = tmp_path / "x" / ("hub" if name == "HF_HOME" else "")
+    assert ab.hub_cache() == hub
+    folder = hub / "models--Qwen--Qwen4-35B-A3B/snapshots/c9/tokenizer-compat"
+    folder.mkdir(parents=True)
+    assert ab.no_tokenizer()
+    (folder / "tokenizer.json").write_text("{}")
+    assert not ab.no_tokenizer()
+
+
+def test_a_dry_run_finds_what_the_installer_would_refuse(desk: Desk) -> None:
+    """A folder of links that somebody made by hand has all files, but the installer does not take it."""
+    links = desk.tmp / "links"
+    for p in (desk.root / "files/glimmer").rglob("*"):
+        if p.is_file() and "blobs" not in p.parts:
+            to = links / p.relative_to(desk.root)
+            to.parent.mkdir(parents=True, exist_ok=True)
+            to.symlink_to(p.resolve())
+    for more in ([], ["--dry-run"]):
+        res = desk.ab("run", "--candidate-dir", str(links), *more)
+        assert res.returncode == 1 and "was not made by the speed check" in res.stderr, res.stderr
+    assert not desk.work.exists()
+
+
+def test_a_server_that_does_not_start_says_why(desk: Desk) -> None:
+    desk.engine(fail_loads=[1])
+    res = desk.ab("run", "--only", "py-args")
+    assert res.returncode == 1 and "The last lines of the server, only for you: serving for" in res.stderr
+    assert "serving for" not in res.stdout
+    assert_private(res.stdout.rstrip("\n"))
+    assert [p.name for p in desk.work.iterdir()] == ["lock"]
 
 
 def test_missing_model_files_are_named_and_not_downloaded(desk: Desk) -> None:

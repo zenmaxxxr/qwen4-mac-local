@@ -253,6 +253,21 @@ def model_folder(setup: str, given: Path | None) -> Path:
     return installed if not missing(setup, installed) else usual
 
 
+def hub_cache() -> Path:
+    """Where Hugging Face tools keep what they load, by their own rules."""
+    if given := os.environ.get("HF_HUB_CACHE"):
+        return Path(given).expanduser()
+    if given := os.environ.get("HF_HOME"):
+        return Path(given).expanduser() / "hub"
+    return sc.home() / ".cache/huggingface/hub"
+
+
+def no_tokenizer() -> bool:
+    """Splash takes the tokenizer of Qwen4 not from the model folder but from this cache, and the
+    server here is offline."""
+    return not any(hub_cache().glob("models--Qwen--Qwen4-35B-A3B/snapshots/*/tokenizer-compat/tokenizer.json"))
+
+
 def missing(setup: str, folder: Path) -> bool:
     """True when a model file is not there or has the wrong size."""
     if setup == "qwen4":
@@ -499,8 +514,18 @@ class Server(sc.Engine):
             "NO_PROXY": "127.0.0.1,localhost",
             "no_proxy": "127.0.0.1,localhost",
         }
+        if v.setup == "qwen4":  # its HOME is empty, and the tokenizer is in the cache of the user
+            env["HF_HUB_CACHE"] = str(hub_cache())
         cmd = [str(sc.find("splash")), *engine_command(v, models, root, port)]
-        self.launch(sc.SETUPS[v.setup], port, run_dir, cmd, env, Path(os.devnull))
+        self.launch(sc.SETUPS[v.setup], port, run_dir, cmd, env, run_dir / "engine.log")
+
+    def last_words(self) -> str:
+        """The end of what the server printed, for the screen only. Its log goes with the work folder."""
+        with suppress(OSError):
+            lines = [x.strip() for x in (self.run_dir / "engine.log").read_text(errors="replace").splitlines()]
+            text = " | ".join([x for x in lines if x][-3:])
+            return text.replace(str(sc.home().resolve()), "~").replace(str(sc.home()), "~")[-600:]
+        return ""
 
     def check(self) -> None:
         try:
@@ -531,6 +556,10 @@ def loaded(side: dict, args: argparse.Namespace, root: Path, limit: float):
         server.watch(server.wait_ready, min(sc.LOAD_LIMIT_S, limit))
         side["load_s"] = server.load_s
         yield server
+    except sc.Ended:
+        if words := server.last_words():
+            sc.say(f"The last lines of the server, only for you: {words}")
+        raise
     finally:
         side["peak"] = server.peak["footprint"]
         side["swap"] = server.grown
@@ -978,8 +1007,10 @@ def preflight(args: argparse.Namespace, sides: dict, root: Path) -> tuple[dict, 
                 else f"get them with speed-check.py --only {base}, or name the folder with --candidate-dir"
             )
             bad.append(f"the model files of {base} are not there or not complete: {how}.")
-        elif base != "36gb-tight" and sc.in_use(s["models"]):
-            bad.append("a speed check or an install is using the model files now.")
+        elif base != "36gb-tight":  # what the installer asks of this folder, but for the sha256
+            bad += cc.cs.problems(s["models"], base, sc.files_of([base]), False, False)
+        elif no_tokenizer():
+            bad.append("the tokenizer of Qwen4 is not on this Mac. How to get its 24 MB: docs/work-ab-tuning.md, Get the files.")
     port = sc.installed()[0]
     if args.port == port:
         bad.append(f"port {port} belongs to the installed server. Choose another one with --port.")
