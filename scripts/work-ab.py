@@ -307,20 +307,36 @@ def clean(root: Path) -> None:
         remove(root / name)
 
 
+UNLOCK = """
+import os, sys
+todo = [sys.argv[1]]
+while todo:
+    path = todo.pop()
+    link = os.path.islink(path)
+    for change in (lambda: os.chflags(path, 0, follow_symlinks=False), lambda: link or os.chmod(path, 0o700)):
+        try:
+            change()
+        except OSError:
+            pass
+    try:
+        todo += [] if link or not os.path.isdir(path) else [e.path for e in os.scandir(path)]
+    except OSError:
+        pass
+"""
+
+
 def remove(folder: Path) -> None:
-    """Deletes a folder that a model could write in. Never follows a link, also not to open up a folder
-    that was locked: the TemporaryDirectory of older Pythons does."""
-    todo = [str(folder)]
-    while todo:
-        path = todo.pop()
-        with suppress(OSError):
-            os.chflags(path, 0, follow_symlinks=False)
-        if os.path.isdir(path) and not os.path.islink(path):
-            with suppress(OSError):
-                os.chmod(path, 0o700, follow_symlinks=False)
-                todo += [e.path for e in os.scandir(path)]
+    """Deletes a folder that a model could write in. Locked files and folders are unlocked first, in the
+    sandbox: so whatever is swapped for a link meanwhile, nothing outside this folder can change."""
+    if folder.is_symlink():
+        folder.unlink()
+    if not folder.exists():
+        return
+    with suppress(OSError, subprocess.TimeoutExpired):
+        cmd = [*sandbox([folder], None), sys.executable, "-I", "-B", "-c", UNLOCK, str(folder.resolve())]
+        subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
     with suppress(RecursionError):
-        shutil.rmtree(folder, ignore_errors=True)
+        shutil.rmtree(folder, ignore_errors=True)  # follows no link either
 
 
 @contextmanager
@@ -622,6 +638,26 @@ def descendants(pid: int, known: dict[int, str] | None = None) -> dict[int, str]
     return found
 
 
+def end_inside(folders: list[Path], before: dict) -> None:
+    """Ends what still works in our own folders, such as a command left in the background whose parent
+    is gone. before: the processes from before the task; none of those is ours to end."""
+    tops = [str(f.resolve()) for f in folders]
+    for _ in range(3):  # one of them can start another one
+        text, pid, found = sc.run("/usr/sbin/lsof", "-a", "-d", "cwd", "-u", str(os.getuid()), "-Fpn"), 0, []
+        for line in text.splitlines():
+            if line[:1] == "p":
+                pid = int(line[1:])
+            elif line[:1] == "n" and any(line[1:] == t or line[1:].startswith(t + "/") for t in tops):
+                found.append(pid)
+        table = sc.processes()
+        ours = [p for p in found if p in table and p != os.getpid() and before.get(p, (0, ""))[1] != table[p][1]]
+        for p in ours:
+            with suppress(OSError):
+                os.kill(p, signal.SIGKILL)
+        if not ours:
+            return
+
+
 def ask_omp(server: Server, side: dict, folder: Path, prompt: str, level: str, limit: float) -> dict:
     """One prompt through the launcher, as omp-qwen4 -p. Gives the time and omp's own numbers."""
     home, log = side["home"], server.run_dir / "events.jsonl"  # where the model cannot write
@@ -632,6 +668,7 @@ def ask_omp(server: Server, side: dict, folder: Path, prompt: str, level: str, l
     env = {**tool_env(home), "SPLASH_URL": f"http://127.0.0.1:{server.port}"}
     job, late, t0 = None, False, time.monotonic()
     seen: dict[int, str] = {}
+    before = sc.processes()
 
     def work() -> bool:
         """Notes all processes under omp while it runs: one that leaves its group and loses its parent
@@ -663,6 +700,8 @@ def ask_omp(server: Server, side: dict, folder: Path, prompt: str, level: str, l
                 if table.get(pid, (0, ""))[1] == start:
                     with suppress(OSError):
                         os.kill(pid, signal.SIGKILL)
+            if before:
+                end_inside([folder, home], before)
     return {"wall": took, "late": late, "failed": bool(job.returncode), "requests": requests_of(log)}
 
 
@@ -701,8 +740,10 @@ def run_task(server: Server, side: dict, task: wt.Task, root: Path, limit: float
             server.check()
         checks = [False] * task.checks
         if not res["late"] and not void:
-            box = Box(root / "tasks")
+            box, before = Box(root / "tasks"), sc.processes()
             checks = server.watch(lambda: wt.grade(task, folder, box), 600)
+            if before:
+                end_inside([folder, box.root], before)
             remove(box.root)
     return {**res, "void": void, "right": sum(checks), "checks": task.checks, "pass": all(checks)}
 

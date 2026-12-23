@@ -15,6 +15,7 @@ import os
 import pty
 import re
 import select
+import shutil
 import signal
 import socket
 import subprocess
@@ -582,6 +583,8 @@ def test_a_run_ends_in_time_at_a_whole_pair(monkeypatch, tmp_path: Path, minutes
     monkeypatch.setattr(ab, "ask_omp", ask_omp)
     monkeypatch.setattr(sc, "warm_up", lambda *_: spend(40))
     monkeypatch.setattr(sc, "on_power", lambda: True)
+    monkeypatch.setattr(sc, "processes", dict)  # nothing real runs here, so nothing is looked for
+    monkeypatch.setattr(ab, "remove", shutil.rmtree)
     monkeypatch.setattr(wt, "grade", lambda task, folder, box: [True] * task.checks)
     (tmp_path / "tasks").mkdir()
     sides = {
@@ -616,6 +619,8 @@ def test_an_endless_task_is_a_loss_wherever_it_comes(monkeypatch, tmp_path: Path
     (tmp_path / "tasks").mkdir()
     names = TASKS[: 7 if minutes == 25 else 15]
     monkeypatch.setattr(sc, "on_power", lambda: True)
+    monkeypatch.setattr(sc, "processes", dict)  # nothing real runs here, so nothing is looked for
+    monkeypatch.setattr(ab, "remove", shutil.rmtree)
     monkeypatch.setattr(sc, "warm_up", lambda *_: None)
     monkeypatch.setattr(wt, "grade", lambda task, folder, box: [True] * task.checks)
     counted = 0
@@ -718,6 +723,9 @@ if plan.get("daemon") and task != "prime":
     code = "import os, sys, time; os.setsid(); open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(100)"
     start = "import subprocess, sys, time; subprocess.Popen([sys.executable, '-c', sys.argv[1], sys.argv[2]]); time.sleep(2.5)"
     subprocess.run([sys.executable, "-c", start, code, "daemon"])
+if plan.get("daemon"):
+    # A command left in the background, in a group of its own, by a shell that is gone at once.
+    subprocess.run(["/bin/bash", "-c", "set -m; /bin/sleep 100 & echo $! > quick"])
 if [side, task] in plan.get("breaks", []):
     sys.exit(1)
 patch = [Path(x).read_text() for x in values("--config")[1:]]
@@ -899,6 +907,8 @@ def test_the_cleanup_follows_no_link(tmp_path: Path) -> None:
     (folder / "locked/deep").chmod(0)
     (folder / "locked").chmod(0)
     ab.remove(folder)
+    with contextlib.suppress(OSError):  # when this fails, pytest still has to be able to delete it
+        os.chflags(folder / "locked/fixed", 0)
     assert not folder.exists()
     assert victim.stat().st_mode & 0o777 == 0o500 and (victim / "file").read_text() == "x" and (victim / "sub").stat().st_mode & 0o777 == 0o500
     victim.chmod(0o700)
@@ -911,14 +921,48 @@ def test_a_process_that_leaves_omp_is_ended_too(desk: Desk) -> None:
     desk.plan(daemon=True)
     # Its number is known from a file that the sandbox let it write; read it before the folder goes.
     seen: list[int] = []
+    mine = subprocess.Popen(["/bin/sleep", "100"], cwd=desk.tmp)  # near it, but not in our folders
     job = desk.popen("run", "--only", "py-args")
     while job.poll() is None:
-        for p in desk.work.glob("tasks/task-*/daemon"):
+        for p in [*desk.work.glob("tasks/task-*/daemon"), *desk.work.glob("tasks/task-*/quick")]:
             with contextlib.suppress(OSError, ValueError):
                 seen.append(int(p.read_text()))
         time.sleep(0.1)
     job.communicate()
-    assert len(set(seen)) == 2 and not any(alive(p) for p in seen)
+    assert len(set(seen)) >= 4 and not any(alive(p) for p in seen)
+    assert mine.poll() is None
+    mine.kill()
+    mine.wait()
+
+
+def test_what_was_there_before_is_never_ended(tmp_path: Path) -> None:
+    """Such as the shell of somebody who looks into the folder."""
+    folder, other = tmp_path / "folder", tmp_path / "folder-2"
+    folder.mkdir()
+    other.mkdir()
+    jobs = [subprocess.Popen(["/bin/sleep", "100"], cwd=folder)]
+    before = sc.processes()
+    jobs += [subprocess.Popen(["/bin/sleep", "100"], cwd=c) for c in (folder, other)]
+    ab.end_inside([folder], before)
+    time.sleep(0.2)
+    assert [j.poll() for j in jobs] == [None, -signal.SIGKILL, None]
+    for j in jobs:
+        j.kill()
+        j.wait()
+
+
+def test_the_cleanup_changes_nothing_outside_even_in_a_race(tmp_path: Path, monkeypatch) -> None:
+    """The worst case: the step that unlocks does follow a link. Then the sandbox stops it."""
+    victim, folder = tmp_path / "victim", tmp_path / "folder"
+    (victim / "sub").mkdir(parents=True)
+    victim.chmod(0o500)
+    folder.mkdir()
+    (folder / "link").symlink_to(victim)
+    assert ab.UNLOCK.count("os.path.islink(path)") == 1
+    monkeypatch.setattr(ab, "UNLOCK", ab.UNLOCK.replace("os.path.islink(path)", "False"))
+    ab.remove(folder)
+    assert not folder.exists() and (victim / "sub").is_dir() and victim.stat().st_mode & 0o777 == 0o500
+    victim.chmod(0o700)
 
 
 def test_a_known_number_of_another_process_is_not_followed(monkeypatch) -> None:
