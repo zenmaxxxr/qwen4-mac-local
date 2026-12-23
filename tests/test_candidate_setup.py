@@ -744,6 +744,15 @@ def test_a_default_below_the_floor_names_only_the_other_one(laptop: Laptop) -> N
 
 
 # --- failures leave HOME as it was ---
+@pytest.mark.parametrize("name", ["setup-qwen4-local.sh", "laptop-setup.sh"])
+def test_python_leaves_no_compiled_files(name: str) -> None:
+    """The snapshots show it only with the python3 of macOS, so the text is checked too."""
+    text = (REPO / "scripts" / name).read_text()
+    assert "\nexport PYTHONDONTWRITEBYTECODE=1\n" in text
+    calls = re.findall(r"\bpython3 -I.*", text.replace('"python3 -I"', ""))
+    assert calls and all(c.startswith("python3 -I -B ") for c in calls)
+
+
 @pytest.mark.parametrize("name", NAMES)
 @pytest.mark.parametrize("mode", ["wrong", "22", "60"])
 def test_a_bad_download_leaves_home_unchanged(
@@ -1105,14 +1114,22 @@ def test_a_found_result_of_no_use_keeps_the_speed_given_earlier(
     assert setting(laptop.overlay, "thresholdTokens") == 118_000
 
 
+def estimate_lines(overlay: str) -> list[str]:
+    marks = ("are an estimate from an assumed speed", "the screen can stay silent for")
+    return [x for x in overlay.splitlines() if any(m in x for m in marks)]
+
+
 def test_the_one_command_takes_a_new_measurement(laptop: Laptop) -> None:
     args = ("glimmer", "--no-update", "--skip-agent")
     first = laptop.sh(*args, script="laptop-setup.sh")
-    assert first.returncode == 0 and "an estimate" in laptop.overlay
+    assert first.returncode == 0, both(first)
+    assert len(estimate_lines(laptop.overlay)) == 2
     laptop.result("glimmer")
-    laptop.sh(*args, script="laptop-setup.sh")
+    second = laptop.sh(*args, script="laptop-setup.sh")
+    assert second.returncode == 0, both(second)
     assert setting(laptop.overlay, "thresholdTokens") == 157_000
-    assert "an estimate" not in laptop.overlay and "silent" not in laptop.overlay
+    assert "# Read speed: 200 tokens/s, measured on this Mac" in laptop.overlay
+    assert estimate_lines(laptop.overlay) == []
 
 
 def test_an_absurd_speed_never_lifts_the_cap(laptop: Laptop) -> None:

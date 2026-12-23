@@ -8,6 +8,8 @@
 # It works with your own user only, on 127.0.0.1 only, and stops only the model
 # server it started. See docs/candidate-setup.md. Runs on /bin/bash 3.2.
 set -euo pipefail
+# No compiled Python files in HOME. "python3 -I" ignores this, so it needs -B too.
+export PYTHONDONTWRITEBYTECODE=1
 
 usage() {
   cat <<'EOF'

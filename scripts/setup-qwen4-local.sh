@@ -13,6 +13,9 @@
 
 [ -n "${BASH_VERSION:-}" ] || exec bash "$0" "$@"
 set -euo pipefail
+# The python3 of macOS keeps its compiled files in ~/Library/Caches. A dry run or
+# a refused install must leave nothing in HOME. "python3 -I" ignores this: add -B.
+export PYTHONDONTWRITEBYTECODE=1
 
 if [[ -z "${HOME:-}" || "${HOME}" != /* || "${HOME}" == *"|"* || "${HOME}" == *$'\n'* ]]; then
   printf '[ERROR] HOME must be set to an absolute path without "|" or newlines.\n' >&2
@@ -1050,7 +1053,7 @@ load_profile_json() {
 
   local parsed
   parsed="$(
-    python3 -I -W ignore - "${json_path}" "${prof}" \
+    python3 -I -B -W ignore - "${json_path}" "${prof}" \
       "${PINNED_BASE_MODEL_REPO}" "${PINNED_DRAFT_MODEL_REPO}" \
       "${PINNED_BASE_MODEL_REVISION}" "${PINNED_DRAFT_MODEL_REVISION}" <<'PY'
 import json
@@ -1901,7 +1904,7 @@ verify_model_dir() {
   fi
   [[ -d "${dir}" ]] || die "${label}: directory not found: ${dir}"
   log_info "Checking sha256 of ${label}: $(manifest_count "${tag}") files in ${dir}..."
-  if ! python3 -I -W ignore - "${tag}" "${dir}" "$(model_manifest)" <<'PY'
+  if ! python3 -I -B -W ignore - "${tag}" "${dir}" "$(model_manifest)" <<'PY'
 import hashlib
 import os
 import stat
@@ -3956,7 +3959,7 @@ PY
     t_end="$(python3 -W ignore -c 'import time; print(f"{time.perf_counter():.6f}")')"
     local py_eval
     if py_eval="$(
-      python3 -I -W ignore -c '
+      python3 -I -B -W ignore -c '
 import ast
 import json
 import math
