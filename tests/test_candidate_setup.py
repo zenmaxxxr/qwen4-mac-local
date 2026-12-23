@@ -12,8 +12,11 @@ import os
 import re
 import shlex
 import shutil
+import signal
+import socket
 import subprocess
 import sys
+import time
 from fractions import Fraction
 from pathlib import Path
 
@@ -21,6 +24,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+import candidate_check as cc  # noqa: E402
 import candidate_setup as cs  # noqa: E402
 from test_setup_qwen4_work_laptop import (  # noqa: E402
     INTERNAL_IDENTIFIER_PATTERNS,
@@ -33,6 +37,7 @@ from test_speed_check import (  # noqa: E402
     REPO,
     SHARED,
     USER,
+    VM_STAT,
     Mac,
     alive,
     fields,
@@ -531,6 +536,12 @@ READS = {
         "150 tokens/s, measured",
     ),
     "another Mac": ({"chip": "Apple M5 Max"}, 130_000, 1200, "from another Mac"),
+    "another Splash": (
+        {"splash": "1.9.2"},
+        130_000,
+        1200,
+        "is from another Splash version, so it is not used",
+    ),
 }
 
 
@@ -540,7 +551,20 @@ def test_the_measured_speed_is_used(laptop: Laptop, case: str) -> None:
     laptop.result("glimmer", **changes)
     got = limits_of(laptop)
     assert got[:2] == (point, timeout) and text in got[2]
-    assert ("assumption" in got[2]) == (case == "another Mac")
+    assert ("assumption" in got[2]) == case.startswith("another")
+
+
+def test_a_result_must_be_from_the_installed_splash(laptop: Laptop) -> None:
+    laptop.set(version="Splash 1.9.2")
+    laptop.result("glimmer", splash="1.9.2")
+    point, _, text = limits_of(laptop)
+    assert point == 157_000 and "200 tokens/s, measured" in text
+    laptop.result("glimmer", stop="memory")  # 1.9.1
+    point, _, text = limits_of(laptop)
+    assert point == 130_000 and "is from another Splash version" in text
+    laptop.set(version="no number")  # then it must be from the usual one
+    res = laptop.sh("--profile", "glimmer", "--dry-run")
+    assert res.returncode == 1 and "did not fit on this Mac" in res.stderr
 
 
 def test_the_measure_command_can_be_pasted(tmp_path: Path) -> None:
@@ -599,9 +623,12 @@ def test_the_order_of_the_sources(laptop: Laptop) -> None:
     assert point == 130_000 and "170 tokens/s, assumption" in text
 
 
-@pytest.mark.parametrize("case", [*BROKEN, "missing", "a folder", "another Mac"])
+OTHERS = {"another Mac": {"chip": "Apple M5 Max"}, "another Splash": {"splash": "1.9.2"}}
+
+
+@pytest.mark.parametrize("case", [*BROKEN, "missing", "a folder", *OTHERS])
 def test_a_named_result_of_no_use_stops(laptop: Laptop, case: str) -> None:
-    wrong = {"chip": "Apple M5 Max"} if case == "another Mac" else reads("NaN")
+    wrong = OTHERS.get(case, reads("NaN"))
     path = Path(named_result(laptop, **wrong))
     if BROKEN.get(case):
         path.write_text(BROKEN[case])
@@ -617,7 +644,7 @@ def test_a_named_result_of_no_use_stops(laptop: Laptop, case: str) -> None:
     ):
         res = laptop.sh(*args, "--speed-file", str(path), script=script)
         assert res.returncode == 1 and "given with --speed-file" in res.stderr
-        why = "another Mac" if case == "another Mac" else "cannot be read"
+        why = f"is from {case}" if case in OTHERS else "cannot be read"
         assert why in res.stderr
     assert snapshot(laptop.home) == before and not laptop.lines("curl")
 
@@ -658,6 +685,7 @@ UNUSABLE = {
 def test_only_a_whole_and_valid_result_counts(
     case: str, tmp_path: Path, monkeypatch, capsys
 ) -> None:
+    monkeypatch.setattr(cs.sc, "splash_version", lambda: "1.9.1")
     monkeypatch.setattr(cs.sc, "chip_name", lambda: "Apple M3 Pro")
     monkeypatch.setattr(cs.sc, "memory_bytes", lambda: 36 * cs.sc.GIB)
     path = tmp_path / cs.sc.RESULTS["glimmer"]
@@ -735,6 +763,26 @@ def test_an_unfit_result_of_another_mac_does_not_refuse(laptop: Laptop) -> None:
     assert limits_of(laptop, "--read-speed", "150")[0] == 118_000
     point, _, text = limits_of(laptop)
     assert point == 130_000 and "from another Mac" in text
+
+
+def test_an_unfit_result_of_another_splash_does_not_refuse(laptop: Laptop) -> None:
+    laptop.result("glimmer", stop="memory", peak_gib=20.7, splash="1.9.2")
+    point, _, text = limits_of(laptop)
+    assert point == 130_000 and "from another Splash version" in text
+    assert "did not fit" not in text
+    path = named_result(laptop, stop="memory", splash="1.9.2")
+    res = laptop.sh("--profile", "glimmer", "--speed-file", path)
+    assert res.returncode == 1 and "from another Splash version" in res.stderr
+    assert "did not fit" not in res.stderr and not laptop.lines("curl")
+
+
+def test_a_result_without_the_splash_version_is_not_used(laptop: Laptop) -> None:
+    data = result_data("glimmer", stop="memory")
+    del data["splash"]
+    laptop.result("glimmer")
+    (laptop.root / cs.sc.RESULTS["glimmer"]).write_text(json.dumps(data))
+    point, _, text = limits_of(laptop)
+    assert point == 130_000 and "cannot be read" in text
 
 
 @pytest.mark.parametrize("speed", ["0", "-5", "fast", "1e9", "", "nan", "200000"])
@@ -1028,6 +1076,8 @@ def test_install_omp_without_bun_stops_first(laptop: Laptop) -> None:
         ["--profile", "glimmer", "--speed-file="],
         ["--profile", "36gb", "--default-candidate"],
         ["--profile", "glimmer", "--install-omp", "--offline"],
+        ["--profile", "glimmer", "--ignore-result"],
+        ["--profile", "36gb", "--dry-run", "--ignore-result"],
         ["--profile", "glimmer", "--profile-json", str(SETUP)],
         ["--profile", "other"],
     ],
@@ -1112,14 +1162,34 @@ def test_every_file_in_the_way_is_listed(laptop: Laptop) -> None:
 def test_no_check_after_an_install_that_stopped(
     laptop: Laptop, args: list[str]
 ) -> None:
-    put(laptop, TARGETS[2])
+    path = put(laptop, TARGETS[2])
+    own_speed_port(laptop)
     before = snapshot(laptop.home)
     res = laptop.sh("glimmer", "--no-update", *args, script="laptop-setup.sh")
-    assert res.returncode == 1 and "The install stopped" in res.stderr
-    assert "== Install glimmer ==" in res.stderr
+    assert res.returncode == 1, both(res)
+    assert f"{path} is not generated by this script. Move it away" in res.stderr
+    # With --measure it is found before the speed check, which takes long.
+    why = "Nothing was measured and nothing was installed." if args else "The install stopped"
+    assert why in res.stderr
+    assert ("== Install glimmer ==" in res.stderr) == (not args)
     assert "== Check" not in res.stderr and "== Measure" not in res.stderr
     assert not laptop.lines("loads") and not laptop.lines("curl")
     assert snapshot(laptop.home) == before
+
+
+def without_models(laptop: Laptop) -> dict[str, str]:
+    """HOME without the folder of the speed check, which has the model files."""
+    found = snapshot(laptop.home).items()
+    return {p: h for p, h in found if not p.startswith(str(laptop.root))}
+
+
+def own_speed_port(laptop: Laptop) -> None:
+    """The speed check's usual port can be in use on the machine that runs this test."""
+    laptop.patch(
+        "laptop-setup.sh",
+        '--only "${name}" --yes',
+        f'--only "${{name}}" --yes --port {laptop.port}',
+    )
 
 
 def test_our_own_older_file_is_backed_up_and_replaced(laptop: Laptop) -> None:
@@ -1437,12 +1507,32 @@ def test_too_much_memory_is_a_loud_failure(laptop: Laptop) -> None:
     assert cells(res)["result"].startswith("FAIL: stopped, engine memory 20.6 GiB")
 
 
+def test_a_check_that_cannot_start_says_so(laptop: Laptop) -> None:
+    note = "The setup is installed, but it was not checked. To check it: "
+    vm_stat = (laptop.state / "vm_stat").read_text()
+    laptop.set(vm_stat=VM_STAT.format(anonymous=1_200_000))
+    assert note not in laptop.check("glimmer").stderr  # not installed yet
+    assert laptop.sh("--profile", "glimmer").returncode == 0
+    res = laptop.check("glimmer")
+    assert res.returncode == 1 and "GiB is needed. Close some apps." in res.stderr
+    (command,) = [x.split(note)[1] for x in res.stderr.splitlines() if note in x]
+    assert command.endswith("/laptop-setup.sh glimmer --check-only")
+    laptop.set(vm_stat=vm_stat)
+    with socket.create_server(("127.0.0.1", laptop.installed_port)):
+        assert note in laptop.check("glimmer").stderr
+        look = laptop.check("glimmer", "--only-look")
+        assert look.returncode == 1 and note not in look.stderr
+    res = laptop.command("bash", "-c", f"{command} --skip-agent")
+    assert res.returncode == 0 and cells(res)["setup"] == "glimmer", both(res)
+
+
 def test_an_unsolved_task_is_a_failure(laptop: Laptop) -> None:
     assert laptop.sh("--profile", "glimmer").returncode == 0
     (laptop.state / "omp_solves").unlink()
     res = laptop.check("glimmer")
     assert res.returncode == 1
     assert cells(res)["result"] == "FAIL: the coding task is not solved"
+    assert STOPPED in res.stderr and USE not in res.stderr
     res = laptop.check("glimmer", "--skip-agent")
     assert res.returncode == 0 and cells(res)["coding task with omp"] == "-"
 
@@ -1500,6 +1590,248 @@ def test_a_running_server_is_never_stopped(laptop: Laptop) -> None:
     assert not alive(pid)
 
 
+def test_a_server_started_during_the_download_stops_the_install(
+    laptop: Laptop,
+) -> None:
+    assert laptop.sh("--profile", "glimmer").returncode == 0
+    old_id, s = cs.sc.SETUPS["glimmer"]["id"], laptop.state
+    pid_file = laptop.home / ".local/state/qwen4-splash/splash.pid"
+    before, loads = without_models(laptop), len(laptop.lines("curl"))
+    code = "import time; time.sleep(120)"
+    server = subprocess.Popen(
+        [sys.executable, "-I", "-c", code, "splash", "serve", "--model", old_id]
+    )
+    try:
+        # It runs from the start, but only the download makes it the installed server.
+        laptop.stub(
+            "curl",
+            f'echo {server.pid} > "{pid_file}"\nexec "{sys.executable}" -I "{s}/curl.py" "{s}" "$@"',
+        )
+        res = laptop.sh("--profile", "thinkingcap")
+        assert res.returncode == 1, both(res)
+        assert "Stop it with: qwen4-splash-stop" in res.stderr
+        assert "The model files are in place" in res.stderr
+        assert "run the same command again" in res.stderr
+        assert len(laptop.lines("curl")) > loads and server.poll() is None
+        after = without_models(laptop)
+        assert after.pop(str(pid_file)) and after == before
+    finally:
+        server.kill()
+        server.wait()
+    loads = len(laptop.lines("curl"))
+    res = laptop.sh("--profile", "thinkingcap")
+    assert res.returncode == 0, both(res)
+    assert len(laptop.lines("curl")) == loads
+
+
+@pytest.mark.parametrize("how", ["qwen4-splash-start", "--foreground"])
+def test_a_server_with_the_same_model_name_stops_the_install(
+    laptop: Laptop, how: str
+) -> None:
+    """The Qwen4 profiles and thinkingcap share a name, and --foreground writes no pid file."""
+    res = laptop.sh("--profile", "36gb-tight", "--skip-download")
+    assert res.returncode == 0, both(res)
+    assert f'--model "{cs.sc.SETUPS["thinkingcap"]["id"]}"' in laptop.start.read_text()
+    models = laptop.home / "local-llm-lab/models"
+    for name in ("Qwen4-35B-A3B-oQ4e-mtp", "Qwen4-35B-A3B-DFlash2"):
+        (models / name).mkdir(parents=True)
+    env = {"HOME": str(laptop.home), "PATH": f"{laptop.bin}:/usr/bin:/bin"}
+    server = subprocess.Popen(
+        [str(laptop.start), *([how] if how.startswith("--") else [])],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    pid_file = laptop.home / ".local/state/qwen4-splash/splash.pid"
+    try:
+        end = time.monotonic() + 30
+        while not cs.sc.port_answers(laptop.installed_port):
+            assert time.monotonic() < end
+            time.sleep(0.05)
+        if how == "qwen4-splash-start":
+            assert server.wait(timeout=30) == 0
+        assert pid_file.exists() == (how == "qwen4-splash-start")
+        before = without_models(laptop)
+        res = laptop.sh("--profile", "thinkingcap")
+        assert res.returncode == 1, both(res)
+        assert "The model files are in place, but the setup files were not" in res.stderr
+        assert "  - the installed server is running. Stop it first" in res.stderr
+        assert without_models(laptop) == before
+        assert cs.sc.port_answers(laptop.installed_port)
+    finally:
+        laptop.command(str(laptop.home / ".local/bin/qwen4-splash-stop"))
+        if server.poll() is None:
+            server.kill()
+            server.wait()
+
+
+STOPPED = "The model server is stopped now."
+USE = "To use the setup: qwen4-splash-start, then omp-qwen4 in your project folder."
+
+
+def test_a_test_server_that_does_not_end_is_a_failure(laptop: Laptop) -> None:
+    earlier = laptop.sh("--profile", "36gb-tight", "--skip-download")
+    assert earlier.returncode == 0, both(earlier)
+    assert laptop.sh("--profile", "glimmer").returncode == 0
+    # It ignores TERM, and the time for KILL is over at once.
+    laptop.engine(stubborn=True)
+    laptop.patch("speed-check.py", "\nSTOP_WAIT_S = 40\n", "\nSTOP_WAIT_S = 1\n")
+    laptop.patch("speed-check.py", "\nKILL_WAIT_S = 10\n", "\nKILL_WAIT_S = 0\n")
+    pid = 0
+    try:
+        res = laptop.check("glimmer", "--skip-agent")
+        (pid,) = json.loads((laptop.state / "pids").read_text())
+        assert alive(pid) and res.returncode == 1, both(res)
+        why = f"the test server did not end, stop it with: kill {pid}"
+        assert cells(res)["result"] == f"FAIL: {why}"
+        assert f"[ERROR] {why}" in res.stderr
+        assert STOPPED not in res.stderr and USE not in res.stderr
+        assert go_back(res) == []  # not while that server runs
+    finally:
+        cmd = ["/bin/ps", "-ww", "-o", "command=", "-p", str(pid)]
+        if pid and str(laptop.state) in subprocess.run(
+            cmd, capture_output=True, text=True
+        ).stdout:
+            os.kill(pid, signal.SIGKILL)
+    end = time.monotonic() + 10
+    while alive(pid) and time.monotonic() < end:
+        time.sleep(0.05)
+    assert not alive(pid)
+
+
+# --- the lines after the table ---
+def go_back(res: subprocess.CompletedProcess[str]) -> list[str]:
+    """The line that says so and the command under it."""
+    lines = res.stderr.splitlines()
+    at = [i for i, x in enumerate(lines) if x.startswith("To go back")]
+    return [x for i in at for x in lines[i : i + 2]]
+
+
+def go_back_text(profile: str) -> str:
+    return (
+        f"To go back to the setup you had before ({profile}), stop the server with "
+        "qwen4-splash-stop and run this. Its model files were not touched."
+    )
+
+
+def test_the_check_says_how_to_go_back(laptop: Laptop) -> None:
+    for name in ("48gb", "36gb-tight"):
+        res = laptop.sh("--profile", name, "--skip-download")
+        assert res.returncode == 0, both(res)
+    for name in ("glimmer", "thinkingcap"):
+        assert laptop.sh("--profile", name).returncode == 0
+    # The newest backup is of glimmer, and an older one is of 48gb.
+    folder = laptop.home / ".local/state/qwen4-splash/backups"
+    stamps = {"48gb": "1", "36gb-tight": "2", "glimmer": "3"}
+    for path in folder.glob("qwen4-splash-start.bak.*"):
+        profile = re.search(r"\(profile: (.*)\)", path.read_text())[1]
+        path.rename(folder / f"qwen4-splash-start.bak.{stamps.pop(profile) * 14}.aB3xYz")
+    assert not stamps
+    before = snapshot(folder)
+    res = laptop.check("thinkingcap", "--skip-agent")
+    assert res.returncode == 0, both(res)
+    script = laptop.repo / "scripts/setup-qwen4-local.sh"
+    command = f"bash {script} --profile 36gb-tight --skip-download"
+    assert go_back(res) == [go_back_text("36gb-tight"), command]
+    # To compare, the check installed it in a HOME of its own: no brew, no download, nothing left.
+    assert not (laptop.state / "calls").exists()
+    assert list((laptop.tmp / "tmp").iterdir()) == []
+    assert STOPPED in res.stderr and "up to 20 GB of memory" in res.stderr
+    assert USE in res.stderr
+    assert snapshot(folder) == before
+    assert res.stdout.endswith("===== END CANDIDATE CHECK (to here) =====\n")
+    back = laptop.command("bash", "-c", go_back(res)[1])
+    assert back.returncode == 0, both(back)
+    assert "(profile: 36gb-tight)" in laptop.start.read_text()
+
+
+def test_the_go_back_command_is_quoted_when_needed(laptop: Laptop) -> None:
+    laptop.repo = laptop.repo.rename(laptop.tmp / "my repo's copy")
+    res = laptop.sh("--profile", "36gb-tight", "--skip-download")
+    assert res.returncode == 0, both(res)
+    old = laptop.start.read_text()
+    assert laptop.sh("--profile", "glimmer").returncode == 0
+    res = laptop.check("glimmer", "--skip-agent")
+    text, command = go_back(res)
+    script = str(laptop.repo / "scripts/setup-qwen4-local.sh")
+    assert shlex.split(command)[:2] == ["bash", script]
+    back = laptop.command("bash", "-c", command)
+    assert back.returncode == 0, both(back)
+    assert laptop.start.read_text() == old
+
+
+def test_a_path_to_paste(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert cc.pasted(tmp_path / "a/b-1.sh") == "~/a/b-1.sh"
+    for name in ("a b", "a$b", "a'b", "a;b"):
+        path = tmp_path / name / "x.sh"
+        assert shlex.split(cc.pasted(path)) == [str(path)]
+        assert not cc.pasted(path).startswith("~")
+    assert cc.pasted(Path("/opt/x.sh")) == "/opt/x.sh"
+
+
+def test_without_splash_no_start_script_is_made(monkeypatch) -> None:
+    """The installer would call brew then."""
+    monkeypatch.setattr(cc.shutil, "which", lambda *a, **kw: None)
+    monkeypatch.setattr(cc.subprocess, "run", lambda *a, **kw: pytest.fail("it ran"))
+    assert cc.start_script_of("36gb-tight") == ""
+
+
+@pytest.mark.parametrize("own", ["port", "flags", "model folder", "offline default"])
+def test_no_go_back_command_that_gives_another_setup(laptop: Laptop, own: str) -> None:
+    args = []
+    if own in ("port", "flags"):
+        path = laptop.tmp / "own.json"
+        value = {"port": laptop.port} if own == "port" else {"decode_gap": 100}
+        path.write_text(json.dumps(value))
+        args = ["--profile-json", str(path)]
+    elif own == "model folder":
+        args = ["--model-dir", str(laptop.home / "models")]
+    res = laptop.sh("--profile", "36gb-tight", "--skip-download", *args)
+    assert res.returncode == 0, both(res)
+    if own == "offline default":  # --offline itself needs the model files
+        text = laptop.start.read_text()
+        assert text.count("SPLASH_OFFLINE:-0}") == 1
+        laptop.start.write_text(text.replace("SPLASH_OFFLINE:-0}", "SPLASH_OFFLINE:-1}"))
+    assert laptop.sh("--profile", "glimmer").returncode == 0
+    res = laptop.check("glimmer", "--skip-agent")
+    assert res.returncode == 0, both(res)
+    assert STOPPED in res.stderr and go_back(res) == []
+
+
+# "36gb" here is a known name in a file without the lines that decide what runs.
+@pytest.mark.parametrize("backup", [None, "glimmer", "other", "", "36gb"])
+def test_no_way_back_without_an_earlier_setup(
+    laptop: Laptop, backup: str | None
+) -> None:
+    assert laptop.sh("--profile", "glimmer").returncode == 0
+    if backup is not None:
+        folder = laptop.home / ".local/state/qwen4-splash/backups"
+        folder.mkdir()
+        head = f"# Generated by setup-qwen4-local.sh (profile: {backup}).\n"
+        (folder / "qwen4-splash-start.bak.20260102030405.aB3xYz").write_text(head)
+    res = laptop.check("glimmer", "--skip-agent")
+    assert res.returncode == 0, both(res)
+    assert go_back(res) == [] and STOPPED in res.stderr and USE in res.stderr
+
+
+def test_the_check_knows_the_other_profiles() -> None:
+    names = "|".join([*cc.OTHER_PROFILES, *cs.CANDIDATES])
+    assert f"\n    auto|{names}) ;;\n" in SETUP.read_text()
+
+
+def test_the_server_is_started_by_hand_and_keeps_its_memory(whole) -> None:
+    """What the line after the table says, looked up in the installed files."""
+    _, laptop, res = whole
+    assert STOPPED in res.stderr
+    launcher = (laptop.home / ".local/bin/omp-qwen4").read_text()
+    assert "Start it with qwen4-splash-start." in launcher
+    start = laptop.start.read_text()
+    assert 'IDLE_RELEASE="${SPLASH_IDLE_RELEASE:-off}"' in start
+    assert '--max-memory "20G"' in start
+
+
 # --- the one command ---
 @pytest.mark.parametrize("args", [[OTHER, "--skip-agent"], []])
 def test_the_update_starts_the_new_version_once(
@@ -1511,7 +1843,49 @@ def test_the_update_starts_the_new_version_once(
     calls = (laptop.state / "calls").read_text()
     pulls = [c for c in calls.splitlines() if "pull" in c]
     assert len(pulls) == 1 and "--ff-only" in pulls[0]
+    assert " -c http.sslVerify=true " in pulls[0]
     assert res.stderr.count(f"== Install {args[0] if args else DEFAULT} ==") == 1
+
+
+def test_the_update_keeps_the_tls_check_on(laptop: Laptop) -> None:
+    s = laptop.state
+    laptop.stub(
+        "git",
+        f'case "$*" in *rev-parse*) cat "{s}/git_head";; *pull*) echo "${{GIT_SSL_NO_VERIFY-unset}} $*" >> "{s}/pulls";; esac',
+    )
+    res = laptop.sh(
+        "--skip-agent", script="laptop-setup.sh", GIT_SSL_NO_VERIFY="1"
+    )
+    assert res.returncode == 0, both(res)
+    (pull,) = (s / "pulls").read_text().splitlines()
+    assert pull.startswith("unset ") and " -c http.sslVerify=true " in pull
+
+
+@pytest.mark.parametrize("scope", ["http.https://github.com/", "http"])
+def test_a_tls_setting_for_one_address(laptop: Laptop, scope: str) -> None:
+    """With the real git. Only the download itself is a stub, so no network is used."""
+    git = ["/usr/bin/git", "-C", str(laptop.repo)]
+    url = "https://github.com/example/example.git"
+    for args in (
+        ["init", "--quiet"],
+        ["remote", "add", "origin", url],
+        ["config", f"{scope}.sslVerify", "false"],
+    ):
+        assert laptop.command(*git, *args).returncode == 0
+    log = laptop.state / "git_calls"
+    laptop.stub(
+        "git",
+        f'echo "$*" >> "{log}"\ncase "$*" in *" pull --ff-only"*) exit 1;; esac\nexec /usr/bin/git "$@"',
+    )
+    put(laptop, TARGETS[0])  # the install stops at once
+    res = laptop.sh("glimmer", script="laptop-setup.sh")
+    assert res.returncode == 1 and "== Install glimmer ==" in res.stderr, both(res)
+    one_address = scope != "http"
+    assert (" pull " in log.read_text()) == (not one_address)
+    warnings = [x for x in res.stderr.splitlines() if "copy that is here" in x]
+    assert len(warnings) == 1 and warnings[0].startswith("[WARN] ")
+    assert ("switch the TLS check off" in warnings[0]) == one_address
+    assert ("did not work" in warnings[0]) == (not one_address)
 
 
 def test_an_update_that_changes_the_default(laptop: Laptop) -> None:
@@ -1533,17 +1907,151 @@ def test_an_update_that_changes_the_default(laptop: Laptop) -> None:
 
 def test_measure_sets_the_limits(laptop: Laptop) -> None:
     # The speed check's own power and port checks run as they are.
-    laptop.patch(
-        "laptop-setup.sh",
-        '--only "${name}" --yes',
-        f'--only "${{name}}" --yes --port {laptop.port}',
-    )
+    own_speed_port(laptop)
     res = laptop.sh(
         *("thinkingcap", "--no-update", "--measure", "--skip-agent"),
         script="laptop-setup.sh",
     )
     assert "measured on this Mac by the speed check" in laptop.overlay, both(res)
     assert "assumption" not in laptop.overlay
+
+
+MEASURE = ("glimmer", "--no-update", "--measure", "--skip-agent")
+LEAVE_OUT = "You can also leave out --measure"
+
+
+def test_measure_with_another_splash_version(laptop: Laptop) -> None:
+    own_speed_port(laptop)
+    laptop.set(version="Splash 1.9.2")
+    res = laptop.sh(*MEASURE, "--other-version", script="laptop-setup.sh")
+    assert "measured on this Mac by the speed check" in laptop.overlay, both(res)
+    result = json.loads((laptop.root / cs.sc.RESULTS["glimmer"]).read_text())
+    assert result["splash"] == "1.9.2"
+
+
+@pytest.mark.parametrize("omp", ["missing", "of Bun"])
+def test_measure_without_omp_and_bun_stops_first(laptop: Laptop, omp: str) -> None:
+    own_speed_port(laptop)
+    (laptop.bin / "omp").unlink()
+    if omp == "of Bun":
+        (laptop.bin / "omp").write_text("#!/usr/bin/env bun\n")
+        (laptop.bin / "omp").chmod(0o755)
+    res = laptop.sh(*MEASURE, script="laptop-setup.sh")
+    assert res.returncode == 1 and "Bun 1.4.4+ is not installed" in res.stderr
+    assert "Nothing was measured and nothing was installed." in res.stderr
+    assert "== Measure" not in res.stderr
+    assert not laptop.lines("curl") and untouched(laptop)
+
+
+def test_the_look_before_measure_leaves_out_an_old_result(laptop: Laptop) -> None:
+    own_speed_port(laptop)
+    laptop.result("glimmer", stop="memory", peak_gib=20.7)
+    path = put(laptop, TARGETS[2])
+    before = snapshot(laptop.home)
+    res = laptop.sh(*MEASURE, script="laptop-setup.sh")
+    assert res.returncode == 1, both(res)
+    assert f"{path} is not generated by this script. Move it away" in res.stderr
+    assert "Nothing was measured and nothing was installed." in res.stderr
+    assert "did not fit" not in res.stderr and "== Measure" not in res.stderr
+    assert snapshot(laptop.home) == before and not laptop.lines("curl")
+
+
+def test_every_stop_of_the_look_stops_before_the_speed_check(laptop: Laptop) -> None:
+    own_speed_port(laptop)
+    (laptop.repo / "addons/keep-task.ts").unlink()
+    res = laptop.sh(*MEASURE, script="laptop-setup.sh")
+    assert res.returncode == 1 and "keep-task.ts is missing" in res.stderr
+    assert "Nothing was measured and nothing was installed." in res.stderr
+    assert "== Measure" not in res.stderr and untouched(laptop)
+
+
+def test_ignore_result_leaves_out_only_the_found_file(laptop: Laptop) -> None:
+    path = named_result(laptop, stop="swap")
+    look = ("--dry-run", "--ignore-result")
+    laptop.result(DEFAULT, **reads(100.0))
+    res = laptop.sh("--default-candidate", *look)
+    assert res.returncode == 0 and "assumption" in res.stdout, both(res)
+    laptop.result("glimmer", stop="memory")
+    assert "assumption" in limits_of(laptop, "--ignore-result")[2]
+    assert limits_of(laptop, "--ignore-result", "--read-speed", "150")[0] == 118_000
+    res = laptop.sh("--profile", "glimmer", *look, "--speed-file", path)
+    assert res.returncode == 1 and "did not fit on this Mac" in res.stderr
+
+
+def test_an_old_result_that_did_not_fit_gives_the_right_advice(laptop: Laptop) -> None:
+    own_speed_port(laptop)
+    laptop.result("glimmer", stop="memory", peak_gib=20.7)
+    laptop.set(power="Now drawing from 'Battery Power'")
+    res = laptop.sh(*MEASURE, script="laptop-setup.sh")
+    assert res.returncode == 1 and "mains power" in res.stderr, both(res)
+    assert "glimmer does not fit beside what is open" in res.stderr
+    assert LEAVE_OUT not in res.stderr and commands(res) == ["thinkingcap"]
+NOT_READY = {
+    "on battery": ({"power": "Now drawing from 'Battery Power'"}, "mains power"),
+    "Low Power Mode": ({"pmset": " lowpowermode         1\n"}, "Low Power Mode is on"),
+    "little memory": (
+        {"vm_stat": VM_STAT.format(anonymous=1_200_000)},
+        "GiB is needed. Close some apps",
+    ),
+    "another Splash": ({"version": "Splash 1.9.2"}, "Splash is version 1.9.2"),
+}
+
+
+@pytest.mark.parametrize("case", NOT_READY)
+def test_measure_stops_before_the_download(laptop: Laptop, case: str) -> None:
+    files, why = NOT_READY[case]
+    own_speed_port(laptop)
+    laptop.set(**files)
+    res = laptop.sh(*MEASURE, script="laptop-setup.sh")
+    assert res.returncode == 1 and why in res.stderr, both(res)
+    assert res.stderr.count("STOP: ") == 1
+    assert "Nothing was installed" in res.stderr and LEAVE_OUT in res.stderr
+    assert "== Install" not in res.stderr
+    assert not laptop.lines("curl") and untouched(laptop)
+
+
+def test_measure_goes_on_after_a_result_that_did_not_fit(laptop: Laptop) -> None:
+    own_speed_port(laptop)
+    laptop.result("glimmer", stop="memory", peak_gib=20.7)
+    path = laptop.root / cs.sc.RESULTS["glimmer"]
+    # It measures again, and this time swap grows: nothing is installed.
+    swap = (laptop.state / "swap").read_text()
+    laptop.engine(act={"7K": "swap"})
+    res = laptop.sh(*MEASURE, script="laptop-setup.sh")
+    assert res.returncode == 1 and "Nothing was installed" in res.stderr, both(res)
+    assert "close apps and run the same command again" in res.stderr
+    assert "leave out --measure" not in res.stderr and "== Install" not in res.stderr
+    assert commands(res) == ["thinkingcap"]
+    assert json.loads(path.read_text())["stop"] == "swap"
+    assert len(laptop.lines("loads")) == 1 and not without_models(laptop)
+    # Apps are closed now, and the same command gets to its end.
+    laptop.engine()
+    laptop.set(swap=swap)
+    res = laptop.sh(*MEASURE, script="laptop-setup.sh")
+    assert json.loads(path.read_text())["stop"] == "none", both(res)
+    assert "measured on this Mac by the speed check" in laptop.overlay
+    assert cells(res)["read speed behind limits"].endswith(", measured")
+
+
+def test_the_order_of_the_steps_with_measure(laptop: Laptop) -> None:
+    own_speed_port(laptop)
+    s = laptop.state
+    laptop.stub("python3", f'echo "$*" >> "{s}/steps"\nexec "{PYTHON}" "$@"')
+    res = laptop.sh(*MEASURE, script="laptop-setup.sh")
+    assert laptop.start.exists(), both(res)
+    marks = {
+        "look": r"/candidate_check\.py glimmer --only-look$",
+        "speed check": r"/speed-check\.py --only glimmer --yes",
+        "install": r"/candidate_setup\.py fetch glimmer ",
+        "check": r"/candidate_check\.py glimmer --skip-agent$",
+    }
+    lines = (s / "steps").read_text().splitlines()
+    steps = [k for x in lines for k, mark in marks.items() if re.search(mark, x)]
+    # The installer looks again just before it writes the setup files.
+    assert steps == ["look", "speed check", "install", "look", "check"]
+    assert "--update-profile" not in both(res)
+    files = len(cs.sc.files_of(["glimmer"]))
+    assert len(laptop.lines("curl")) == files  # nothing is downloaded twice
 
 
 @pytest.mark.parametrize(
@@ -1553,6 +2061,7 @@ def test_measure_sets_the_limits(laptop: Laptop) -> None:
         ["glimmer", "thinkingcap"],
         ["glimmer", "--check-only", "--dry-run"],
         ["glimmer", "--measure", "--read-speed", "300"],
+        ["glimmer", "--other-version"],
         ["glimmer", "--read-speed"],
         ["glimmer", "--speed-file"],
         ["glimmer", "--measure", "--speed-file", "x.json"],

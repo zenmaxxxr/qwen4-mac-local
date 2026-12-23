@@ -9,6 +9,7 @@ from there, so there is no second copy that can drift. Python 3.9+, standard lib
   candidate_setup.py plan NAME --dir DIR [--no-download]   looks only, checks no sha256; fails when the install would
   candidate_setup.py fetch NAME --dir DIR    download what is missing, check every sha256
   candidate_setup.py verify NAME --dir DIR   check every sha256, download nothing
+  candidate_setup.py fit NAME [--dir DIR]    prints nothing; fails when the speed check's result says "did not fit"
 
 DIR is the speed check's own folder, so a model that was measured is not downloaded again.
 """
@@ -195,16 +196,21 @@ class Unusable(Exception):
     """Why a result file does not count."""
 
 
+def engine_version() -> str:
+    """The Splash version that a result must be from: the one that is installed now."""
+    return sc.splash_version() or sc.ENGINE_VERSION
+
+
 def measured(name: str, root: Path, path: Path, how: str = "") -> Speed:
     """The slowest cold read of the largest size in a result file of the speed check.
-    A result of this Mac that says the model does not fit refuses the install."""
+    A result of this Mac and this Splash version that says the model does not fit refuses the install."""
     unusable = Unusable(f"cannot be read as a result for {name}")
     try:
         if not path.is_file():
             raise unusable
         data = json.loads(path.read_text())
         mac = (data["chip"], data["memory_gb"])
-        peak, stop = data["peak_gib"], data["stop"]
+        peak, stop, engine = data["peak_gib"], data["stop"], data["splash"]
         if data["schema"] != 1 or data["model"] != name or stop not in sc.STOP_WORDS:
             raise unusable
         if type(peak) not in (int, float) or not math.isfinite(peak) or peak <= 0:
@@ -220,6 +226,8 @@ def measured(name: str, root: Path, path: Path, how: str = "") -> Speed:
         raise unusable from None
     if mac != (sc.chip_name(), round(sc.memory_bytes() / sc.GIB)):
         raise Unusable("is from another Mac")
+    if engine != engine_version():
+        raise Unusable("is from another Splash version")
     if stop in sc.NO_FIT or peak > sc.MEMORY_LIMIT_GIB:
         other = next(n for n in CANDIDATES if n != name)
         raise sc.Refused(
@@ -253,6 +261,15 @@ def result_of(
         return None, str(e)
 
 
+def fits(name: str, root: Path) -> bool:
+    """False when the result in the speed check's folder would refuse an install."""
+    try:
+        result_of(name, root, root / sc.RESULTS[name])
+    except sc.Refused:
+        return False
+    return True
+
+
 def remembered(line: str | None) -> Speed | None:
     """The speed of the installed setup, if it was given with an option. For --update-profile."""
     kinds = r"given with --read-speed|measured .*, --speed-file\)"
@@ -267,13 +284,15 @@ def read_speed(
     given: str | None = None,
     speed_file: Path | None = None,
     earlier: str | None = None,
+    ignore_result: bool = False,
 ) -> Speed:
     """The first of: the number given now, the file named now, the found file, what the installed
     setup was given, the assumption. A named file that is of no use stops; a found one is left out.
-    Fit is another question than speed: every result is read, and one that says "did not fit" stops."""
+    Fit is another question than speed: every result is read, and one that says "did not fit" stops.
+    With ignore_result the found file is not read: it is about to be measured again."""
     path = root / sc.RESULTS[name]
     found, found_fault = None, ""
-    if os.path.lexists(path):
+    if os.path.lexists(path) and not ignore_result:
         found, found_fault = result_of(name, root, path)
     named, named_fault = None, ""
     if speed_file is not None:
@@ -352,6 +371,7 @@ def settings(
     earlier: str | None = None,
     by_default: bool = False,
     self_test: bool = False,
+    ignore_result: bool = False,
 ) -> dict[str, object]:
     data = KEEP_TASK.read_bytes() if KEEP_TASK.is_file() else b""
     if hashlib.sha256(data).hexdigest() != KEEP_TASK_SHA256:
@@ -361,7 +381,7 @@ def settings(
     if self_test:  # only asks the installed server; the limits play no part
         speed = Speed(Fraction(1000), "given", "self-test")
     else:
-        speed = read_speed(name, root, given, speed_file, earlier)
+        speed = read_speed(name, root, given, speed_file, earlier, ignore_result)
     point, timeout = check_point(name, root, speed, speed_file, by_default)
     setup, text = sc.SETUPS[name], CANDIDATES[name]
     sampling = setup["sampling"]
@@ -486,7 +506,7 @@ def options() -> argparse.Namespace:
         description="Part of setup-qwen4-local.sh: files, flags and limits of the candidate setups."
     )
     ap.add_argument(
-        "action", choices=["default", "settings", "plan", "fetch", "verify"]
+        "action", choices=["default", "settings", "plan", "fetch", "verify", "fit"]
     )
     ap.add_argument("name", choices=list(CANDIDATES), nargs="?")
     ap.add_argument("--dir", type=Path)
@@ -497,8 +517,15 @@ def options() -> argparse.Namespace:
         "--by-default", action="store_true", help="the user gave no setup name"
     )
     ap.add_argument("--self-test", action="store_true")
+    ap.add_argument(
+        "--ignore-result",
+        action="store_true",
+        help="do not read the result in the speed check's folder",
+    )
     ap.add_argument("--no-download", action="store_true")
     args = ap.parse_args()
+    if args.action == "fit" and not args.dir:
+        args.dir = sc.home() / sc.FOLDER
     if args.action != "default" and not (args.name and args.dir):
         ap.error("a setup name and --dir are needed")
     return args
@@ -510,6 +537,8 @@ def main() -> int:
         print(DEFAULT_PROFILE)
         return 0
     root = Path(os.path.abspath(args.dir))
+    if args.action == "fit":
+        return 0 if fits(args.name, root) else 1
     rows = sc.files_of([args.name])
     sc.SIGNALS.install()
     try:
@@ -519,7 +548,7 @@ def main() -> int:
             )
             found = settings(
                 *(args.name, root, args.read_speed, file),
-                *(args.earlier, args.by_default, args.self_test),
+                *(args.earlier, args.by_default, args.self_test, args.ignore_result),
             )
             for key, value in found.items():
                 print(f"{key}|{value}")

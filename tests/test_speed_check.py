@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import mmap
 import os
 import pty
 import re
@@ -1012,6 +1013,25 @@ def test_too_much_engine_memory(mac: Mac) -> None:
     assert not mac.root.joinpath("run").exists()
 
 
+def test_a_short_peak_between_two_looks_counts(mac: Mac) -> None:
+    text = mac.script.read_text()
+    fake = "\n\ndef highest_footprint(pid):\n    return int(20.6 * GIB)\n\n\nif __name__ =="
+    mac.script.write_text(text.replace("\n\nif __name__ ==", fake))
+    row = fields(mac.run("--yes", "--only", "glimmer").stdout)[1]
+    assert row["stop"] == "engine_memory_20.6_GiB_is_over_20.5_GiB"
+    assert row["peak_gib"] == "20.60" and saved_stop(mac, "glimmer") == "memory"
+
+
+def test_macos_keeps_the_highest_footprint() -> None:
+    sc, size = load_script(), 64 * 1024**2
+    with mmap.mmap(-1, size) as block:
+        block.write(b"x" * size)
+        during = sc.rusage(os.getpid())[0]
+    after = sc.rusage(os.getpid())[0]
+    assert after < during - size / 2
+    assert sc.highest_footprint(os.getpid()) >= during
+
+
 def test_engine_memory_that_cannot_be_read(mac: Mac) -> None:
     text = mac.script.read_text()
     fake = "\n\ndef rusage(pid):\n    return None\n\n\nif __name__ =="
@@ -1068,9 +1088,11 @@ def test_power_is_checked_after_each_timed_read(mac: Mac, flags: tuple) -> None:
 def test_no_fit_in_the_table_cache_run_reaches_the_file(
     mac: Mac, load: int, word: str
 ) -> None:
-    """Load 1 runs with off, load 2 with on, as the setup does."""
+    """Load 1 runs with off, load 2 with on, as the setup does. Only that one decides."""
     mac.engine(act={"table": "swap"}, act_load=load)
-    rows = fields(mac.run("--yes", "--only", "thinkingcap").stdout)
+    res = mac.run("--yes", "--only", "thinkingcap")
+    assert res.returncode == (word != "none"), res.stderr
+    rows = fields(res.stdout)
     tables = [r["stop"] for r in rows if "table_cache" in r]
     assert rows[1]["stop"] == "none" and len(tables) == load
     assert tables[-1].startswith("swap_grew")
@@ -1245,6 +1267,23 @@ def test_tools_do_not_get_the_ctrl_c_of_the_terminal() -> None:
     assert int(sc.run("sh", "-c", "ps -o pgid= -p $$")) != os.getpgrp()
 
 
+def test_a_server_that_does_not_end_is_a_failure(mac: Mac) -> None:
+    """The numbers are fine, but the memory is still in use."""
+    mac.engine(stubborn=True, ane=["split"])
+    text = mac.script.read_text()
+    for name, old, new in (("STOP_WAIT_S", 40, 1), ("KILL_WAIT_S", 10, 0)):
+        assert text.count(f"\n{name} = {old}\n") == 1
+        text = text.replace(f"\n{name} = {old}\n", f"\n{name} = {new}\n")
+    mac.script.write_text(text)
+    res = mac.run("--yes", "--only", "glimmer")
+    (pid,) = json.loads((mac.state / "pids").read_text())  # the fixture ends it
+    assert alive(pid) and res.returncode == 1, res.stderr
+    assert fields(res.stdout)[1]["stop"] == "none"
+    assert saved_stop(mac, "glimmer") == "none"
+    (line,) = stops(res)
+    assert line.endswith(f"still runs. Stop it with: kill {pid}")
+
+
 LEFT = {
     "it runs": "kill {pid}",
     "pid of another": None,
@@ -1360,7 +1399,9 @@ def test_neural_engine(mac: Mac, case: str) -> None:
 
 def test_table_cache_failure_keeps_the_series(mac: Mac) -> None:
     mac.engine(fail_loads=[1])
-    rows = fields(mac.run("--yes", "--only", "thinkingcap").stdout)
+    res = mac.run("--yes", "--only", "thinkingcap")
+    assert res.returncode == 0, res.stderr
+    rows = fields(res.stdout)
     assert len([r for r in rows if "size" in r]) == 3 and rows[1]["stop"] == "none"
     assert [(r["table_cache"], r["stop"]) for r in rows if "table_cache" in r] == [
         ("off", "the_engine_ended_by_itself"),

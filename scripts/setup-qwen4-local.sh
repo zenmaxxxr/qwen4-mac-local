@@ -85,6 +85,7 @@ SPEED_FILE=""
 EARLIER_SPEED=""
 DEFAULT_CANDIDATE=0
 INSTALL_OMP=0
+IGNORE_RESULT=0
 
 # Runtime state for file installs (see "Safe file installs" below)
 STAGE_DIR=""
@@ -233,6 +234,9 @@ Options:
                                 is not in its own folder. --read-speed goes first
   --install-omp               Candidate setups: install omp 19.8.9 with Bun when omp
                                 is missing or older
+  --ignore-result             Candidate setups, only with --dry-run: leave out the result
+                                in speed-check.py's own folder. laptop-setup.sh
+                                uses it before it measures again
   --profile-json <path>       Optional JSON override: flat keys, or a
                                 winning_base_profile.json (schema 1.x or 2.x)
   --update-profile            Re-apply the profile to an existing install: rewrite
@@ -679,6 +683,10 @@ parse_args() {
         INSTALL_OMP=1
         shift
         ;;
+      --ignore-result)
+        IGNORE_RESULT=1
+        shift
+        ;;
       --update-profile)
         UPDATE_PROFILE=1
         shift
@@ -741,6 +749,12 @@ parse_args() {
   fi
   if (( INSTALL_OMP == 1 && (OFFLINE == 1 || UPDATE_PROFILE == 1 || SELF_TEST == 1) )); then
     log_error "--install-omp needs a full install with the network."
+    exit 2
+  fi
+
+  # An install must not get past a result that says "did not fit".
+  if (( IGNORE_RESULT == 1 && DRY_RUN == 0 )); then
+    log_error "--ignore-result goes only with --dry-run."
     exit 2
   fi
 
@@ -3367,8 +3381,8 @@ installed_profile() {
 # Called when PROFILE is final. Options that do not fit the profile stop here.
 select_candidate() {
   if ! is_candidate "${PROFILE}"; then
-    if [[ -n "${READ_SPEED}${SPEED_FILE}" ]] || (( INSTALL_OMP == 1 )); then
-      log_error "--read-speed, --speed-file and --install-omp are only for --profile glimmer or thinkingcap."
+    if [[ -n "${READ_SPEED}${SPEED_FILE}" ]] || (( INSTALL_OMP == 1 || IGNORE_RESULT == 1 )); then
+      log_error "--read-speed, --speed-file, --install-omp and --ignore-result are only for --profile glimmer or thinkingcap."
       exit 2
     fi
     return 0
@@ -3405,6 +3419,9 @@ load_candidate() {
   fi
   if (( DEFAULT_CANDIDATE == 1 )); then
     args+=(--by-default)
+  fi
+  if (( IGNORE_RESULT == 1 )); then
+    args+=(--ignore-result)
   fi
   values="$(candidate_py "${args[@]}")" || exit 1
   while IFS='|' read -r key val; do
@@ -3636,6 +3653,16 @@ check_running_server() {
   args="$(ps -p "${pid}" -o args= 2>/dev/null || true)"
   if [[ "${args}" == *" --model ${old_id}"* ]]; then
     add_problem "The model server of the installed setup still runs (pid ${pid}). Stop it with: qwen4-splash-stop"
+  fi
+}
+
+# The look above knows the installed server by its pid file and by a model name
+# that is not the new one. This one finds any Splash server: the Qwen4 profiles
+# and thinkingcap share a name, and --foreground writes no pid file.
+check_any_server() {
+  local why
+  if ! why="$(python3 -I -B -W ignore "${SCRIPT_DIR}/candidate_check.py" "${CANDIDATE}" --only-look 2>&1)"; then
+    add_problem "${why#"[ERROR] "}"
   fi
 }
 
@@ -4292,6 +4319,13 @@ main() {
   if (( UPDATE_PROFILE == 1 )); then
     report_update_changes
   fi
+  # Again: a download takes long, and the server can have been started meanwhile.
+  READY_PROBLEMS=""
+  check_running_server
+  if [[ -n "${CANDIDATE}" && -z "${READY_PROBLEMS}" ]]; then
+    check_any_server
+  fi
+  [[ -z "${READY_PROBLEMS}" ]] || die "The model files are in place, but the setup files were not changed. Stop the server, then run the same command again:${READY_PROBLEMS}"
   write_user_files
 
   case ":${PATH}:" in
