@@ -433,6 +433,72 @@ def test_omp_gets_both_extensions_in_order(whole) -> None:
     assert argv[argv.index("--thinking") + 1] == "xhigh" and "--offline" in argv
 
 
+# omp's window adds these to the request, "omp -p" does not. Both must send the same.
+WINDOW = {
+    "personality": "none",
+    "tools.intentTracing": "false",
+    "tui.renderMermaid": "false",
+    "tui.renderSvg": "false",
+    "tui.renderEmbeds": "false",
+    "tui.reactions": "false",
+    "tui.autoGraph": '"off"',
+}
+
+
+def settings_of(overlay: str) -> list[tuple[str, str]]:
+    """The settings of the first two levels, as omp names them."""
+    found, group = [], ""
+    for line in overlay.splitlines():
+        if m := re.fullmatch(r"(  )?([A-Za-z]\w*):(?: (.*))?", line):
+            if not m[1]:
+                group = m[2]
+            found.append((f"{group}.{m[2]}" if m[1] else m[2], m[3] or ""))
+    return found
+
+
+@pytest.mark.parametrize("key", WINDOW)
+def test_the_window_adds_nothing_that_has_a_setting(whole, key: str) -> None:
+    _, laptop, _ = whole
+    # A group that is there twice would lose its first settings.
+    group = key.split(".")[0]
+    keys = [k for k, _ in settings_of(laptop.overlay)]
+    assert keys.count(group) == 1
+    assert [v for k, v in settings_of(laptop.overlay) if k == key] == [WINDOW[key]]
+
+
+def test_the_window_asks_for_no_title(whole) -> None:
+    _, laptop, _ = whole
+    (argv,) = laptop.lines("omp_argv")
+    assert "--no-title" in argv
+
+
+def test_the_one_command_brings_the_window_settings(laptop: Laptop) -> None:
+    """An install from before they came: both files are updated with a backup, the start script is not."""
+    assert laptop.sh("--profile", "glimmer").returncode == 0
+    launcher = laptop.home / ".local/bin/omp-qwen4"
+    new = {p: p.read_text() for p in (laptop.omp_dir / "local.yml", launcher)}
+    old = {
+        p: re.sub(r"\n\n# These keep the request.*", "\n", t, flags=re.S)
+        .replace('keep-task.ts" --no-title)', 'keep-task.ts")')
+        for p, t in new.items()
+    }
+    for path, text in old.items():
+        assert text != new[path]
+        path.write_text(text)
+    start = laptop.start.read_text()
+    res = laptop.sh("glimmer", "--skip-agent", script="laptop-setup.sh")
+    assert res.returncode == 0, both(res)
+    assert {p: p.read_text() for p in new} == new and laptop.start.read_text() == start
+    backups = (laptop.home / ".local/state/qwen4-splash/backups").iterdir()
+    assert sorted(p.read_text() for p in backups) == sorted(old.values())
+
+
+def test_the_qwen4_profiles_keep_the_window_of_omp(laptop: Laptop) -> None:
+    res = laptop.sh("--profile", "36gb-tight", "--skip-download")
+    assert res.returncode == 0, both(res)
+    assert not {k for k, _ in settings_of(laptop.overlay)} & set(WINDOW)
+
+
 def test_the_addon_is_shipped_byte_for_byte(whole) -> None:
     _, laptop, _ = whole
     for path in (REPO / "addons/keep-task.ts", laptop.omp_dir / "keep-task.ts"):

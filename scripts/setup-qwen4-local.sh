@@ -3445,8 +3445,13 @@ load_candidate() {
   OVERLAY_LIMITS="$(candidate_limits | sed 's/^/# /')"$'\n'
   # omp's first-run questions would wait in front of the first prompt.
   OVERLAY_END=$'\n\nstartup:\n  setupWizard: false'
+  # The setup was tested with omp -p. omp's window adds more to each request:
+  # leave out what omp has a setting for. There is no title request either.
+  OVERLAY_END+=$'\n\n# These keep the request of the omp window close to that of omp -p.'
+  OVERLAY_END+=$'\npersonality: none\n\ntools:\n  intentTracing: false\n\ntui:'
+  OVERLAY_END+=$'\n  renderMermaid: false\n  renderSvg: false\n  renderEmbeds: false\n  reactions: false\n  autoGraph: "off"'
   LAUNCH_EXTRA_FILES=' "${QWEN4_OMP_DIR}/keep-task.ts"'
-  LAUNCH_EXTRA_ARGS=' --extension "${QWEN4_OMP_DIR}/keep-task.ts"'
+  LAUNCH_EXTRA_ARGS=' --extension "${QWEN4_OMP_DIR}/keep-task.ts" --no-title'
 }
 
 # The speed, the point, the timeout and why. In the plan, at the end of an
