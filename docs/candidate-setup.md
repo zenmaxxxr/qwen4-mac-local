@@ -18,12 +18,12 @@ This installs the default and prints its name first. For the other one, on reque
 It does this, in this order:
 
 1. Looks if a model server runs. If so it stops there and says how to end it. It never stops a server that it did not start.
-2. Updates this repo (`git pull --ff-only`, always with the TLS check on). If that fails it says so and goes on with the copy you have.
-3. With `--measure` only: first looks if anything would stop the install (a file of yours in the way, omp or Bun missing), then runs the [speed check](speed-check.md) for this model. The speed check looks at power, memory and the Splash version before it downloads anything, and it downloads the same files into the same folder. If it stops, nothing is installed.
-4. Installs the setup: `setup-qwen4-local.sh --install-omp` with `--profile <name>`, or with `--default-candidate` when you gave no name. After a speed check it finds the files and the measured speed by itself.
+2. Updates this repo (`git pull --ff-only`, always with the TLS check on). If that fails, or if your git settings switch the TLS check off for this address, it says so and goes on with the copy you have.
+3. With `--measure` only: first looks if anything would stop the install (for example a file of yours in the way, or omp or Bun missing), then runs the [speed check](speed-check.md) for this model. The speed check looks at power, memory and the Splash version before it downloads anything, and it downloads the same files into the same folder. If it stops, nothing is installed.
+4. Installs the setup: `setup-qwen4-local.sh --install-omp` with `--profile <name>`, or with `--default-candidate` when you gave no name. After a speed check it finds the files and the measured speed by itself. Just before it writes the setup files it looks again if a model server runs; if so, it stops and changes none of them. The same holds for `--update-profile`.
 5. Checks it: starts the server, reads about 7K tokens cold and once more (then most of them must come from the cache), gives omp one small coding task, stops the server, and prints one table. Copy the lines from `BEGIN` to `END`.
 
-After the check the model server is stopped. To use the setup, run `qwen4-splash-start`, then `omp-qwen4` in your project folder; the check prints these two after a `PASS`. A running server holds up to 20 GB of memory until you run `qwen4-splash-stop`. If you had a Qwen4 profile installed before, the check also prints the command that goes back to it; the model files of that profile were not touched. It leaves that line out when the earlier setup had its model files in a folder of your own. If you installed it with `--profile-json`, give that option again. The files that were replaced are in `~/.local/state/qwen4-splash/backups`.
+After the check the model server is stopped. To use the setup, run `qwen4-splash-start`, then `omp-qwen4` in your project folder; the check prints these two after a `PASS`. A running server holds up to 20 GB of memory until you run `qwen4-splash-stop`. If you had a Qwen4 profile installed before, the check also prints the command that goes back to it; the model files of that profile were not touched. It leaves that command out when it would not give the same setup again: when the earlier one had its own port, engine flags, model folder or offline default. The files that were replaced are in `~/.local/state/qwen4-splash/backups`.
 
 Close big apps first: the check needs 21 GiB of free memory. Splash 1.9.1 or later is installed with Homebrew when it is missing. omp needs [Bun](https://bun.sh) 1.4.4 or later: `brew install oven-sh/bun/bun`.
 
@@ -38,6 +38,7 @@ bash ~/qwen4-mac-local/scripts/laptop-setup.sh --dry-run
 | `--check-only` | Only step 5 (no update, no install) |
 | `--no-update` | Leave out step 2 |
 | `--measure` | Before the install run the speed check for this model (step 3: 30 minutes or more, on mains power) and set the limits from it. It needs Splash 1.9.1 to be there already. An old result does not stop it: it measures again |
+| `--other-version` | With `--measure`: measure with the Splash version that is there, also when it is not 1.9.1 |
 | `--read-speed <n>` | Use this cold read speed, in tokens per second |
 | `--speed-file <path>` | Use this result file of the speed check, when it is not in the speed check's own folder |
 | `--skip-agent` | Leave out the coding task |
@@ -67,7 +68,7 @@ The installer never replaces a file that is not its own. If one is in the way (a
 
 ## Memory: the 20.5 GiB rule
 
-The engine's cap is 20 GiB. The check looks at the engine's memory every second. Over 20.5 GiB it stops the server and prints `MEMORY TOO HIGH` as a failure. It also stops when swap grows by more than 50 MB or memory pressure leaves normal. The server keeps its memory until you run `qwen4-splash-stop`: `--idle-release` is `off`, as in the measured setup.
+The engine's cap is 20 GiB. The check looks at the engine's memory every second, and at the highest value that macOS kept for it. Over 20.5 GiB it stops the server and prints `MEMORY TOO HIGH` as a failure. It also stops when swap grows by more than 50 MB or memory pressure leaves normal. The server keeps its memory until you run `qwen4-splash-stop`: `--idle-release` is `off`, as in the measured setup.
 
 ## The limits, from the read speed
 
@@ -81,13 +82,13 @@ omp shortens ("compacts") a conversation at a set size, the shrink point. After 
 Where `v` comes from, first match first (if the model fits is another question, see below the list):
 
 1. `--read-speed <n>`, given in this call.
-2. `--speed-file <path>`, a result file of the speed check. It must be valid, for this model, from this Mac, from Splash 1.9.1, and from a speed check that ran to its end with a cold read of the largest size, 110K tokens; otherwise the installer stops.
+2. `--speed-file <path>`, a result file of the speed check. It must be valid, for this model, from this Mac, from the Splash version that is installed now, and from a speed check that ran to its end with a cold read of the largest size, 110K tokens; otherwise the installer stops.
 3. The result file that the speed check left in its own folder (`speed-<name>.json`). If it cannot be used, for the same reasons, the installer warns and goes on to the next source.
 4. An assumption for this class of Mac: 170 tokens/s for `glimmer`, 700 tokens/s for `thinkingcap`. This is only a start value until the Mac is measured. The output and `local.yml` then say that the limits are an estimate, how long the screen can stay silent, and the command that measures the speed.
 
 From a result file it takes the cold read of 110K tokens, and the slowest one if there are more. It never uses the speed of a smaller read.
 
-If a result in 2 or 3 is from this Mac and Splash 1.9.1 and says that the model did not fit, nothing is installed, wherever the speed comes from: the engine took more than 20.5 GiB, swap grew by more than 50 MB, or memory pressure left normal. The message has the reason and the highest memory. Close apps and run the speed check again, or install the other one; it prints both commands. `--measure` runs the speed check again by itself. `--read-speed` replaces the speed of a good result, but it does not get past this one.
+If a result in 2 or 3 is from this Mac and the installed Splash version and says that the model did not fit, nothing is installed, wherever the speed comes from: the engine took more than 20.5 GiB, swap grew by more than 50 MB, or memory pressure left normal. The message has the reason and the highest memory. Close apps and run the speed check again, or install the other one; it prints both commands. `--measure` runs the speed check again by itself. `--read-speed` replaces the speed of a good result, but it does not get past this one.
 
 After the speed check, run the one command again, or `setup-qwen4-local.sh --update-profile`. Both take the measured speed by themselves, with no extra option. `--update-profile` keeps a speed you once gave with `--read-speed` or `--speed-file` only while there is no usable result file in the speed check's folder.
 

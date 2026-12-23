@@ -278,13 +278,22 @@ class _RUsage(ctypes.Structure):  # rusage_info_v4 of <sys/resource.h>
     ]
 
 
-def rusage(pid: int) -> tuple[int, int, int] | None:
-    """(footprint, wired, resident) of one process in bytes."""
+def pid_info(pid: int) -> _RUsage | None:
     info = _RUsage()
     lib = ctypes.CDLL("/usr/lib/libproc.dylib")
-    if lib.proc_pid_rusage(int(pid), 4, ctypes.byref(info)) != 0:
-        return None
-    return info.footprint, info.wired, info.resident
+    return info if lib.proc_pid_rusage(int(pid), 4, ctypes.byref(info)) == 0 else None
+
+
+def rusage(pid: int) -> tuple[int, int, int] | None:
+    """(footprint, wired, resident) of one process in bytes."""
+    info = pid_info(pid)
+    return (info.footprint, info.wired, info.resident) if info else None
+
+
+def highest_footprint(pid: int) -> int:
+    """The highest footprint of one process since it started, kept by macOS; 0 when unknown."""
+    info = pid_info(pid)
+    return info.max_footprint if info else 0
 
 
 def vm_pages() -> dict[str, int]:
@@ -744,6 +753,12 @@ def disk_free(folder: Path) -> int:
     return int(df[1]) * 1024 if df else 0
 
 
+def splash_version() -> str | None:
+    """Of the Splash that is installed now; None when there is none or it cannot be read."""
+    version = re.match(r"Splash (\d+\.\d+\.\d+)", run("splash", "--version"))
+    return version[1] if version else None
+
+
 def spare_gib(setups: list[str]) -> int:
     """The engine keeps 10 GiB of the disk free, then its cache, then 2 GiB."""
     return 12 + max(SETUPS[s]["cache_gib"] for s in setups)
@@ -791,8 +806,7 @@ def preflight(args: argparse.Namespace, root: Path, rows: list[dict]) -> dict:
             "Delete the folder with --remove first."
         )
 
-    version = re.match(r"Splash (\d+\.\d+\.\d+)", run("splash", "--version"))
-    facts["engine"] = version[1] if version else "unknown"
+    facts["engine"] = splash_version() or "unknown"
     if not find("splash"):
         bad.append("Splash is not installed.")
     elif facts["engine"] != ENGINE_VERSION and not args.other_version:
@@ -890,6 +904,7 @@ class Engine:
 
     active: Engine | None = None
     stuck = False  # a server did not end; nothing more is loaded
+    stuck_pids = ""  # of that server, for the kill command
 
     def __init__(
         self,
@@ -991,7 +1006,8 @@ class Engine:
         if self.proc.poll() is not None:
             raise Ended("the engine ended by itself")
         self.find_processes()
-        used = [u for u in map(rusage, {self.proc.pid, *self.tree}) if u]
+        pids = {self.proc.pid, *self.tree}
+        used = [u for u in map(rusage, pids) if u]
         if not any(u[0] for u in used) or self.blind > 4:
             time.sleep(0.5)  # it may just be ending
             if self.proc.poll() is not None:
@@ -1004,10 +1020,12 @@ class Engine:
         self.file_pages[1] = pages.get("File-backed pages", 0)
         for k, v in now.items():
             self.peak[k] = max(self.peak[k], v)
+        # Also a short peak between two looks. The server had at least what one process had.
+        self.peak["footprint"] = max(self.peak["footprint"], *map(highest_footprint, pids))
         self.swap[1], level = swap_and_pressure()
-        if now.get("footprint", 0) > MEMORY_LIMIT_GIB * GIB:
+        if self.peak["footprint"] > MEMORY_LIMIT_GIB * GIB:
             raise Stopped(
-                f"engine memory {now['footprint'] / GIB:.1f} GiB is over {MEMORY_LIMIT_GIB} GiB",
+                f"engine memory {self.peak['footprint'] / GIB:.1f} GiB is over {MEMORY_LIMIT_GIB} GiB",
                 "memory",
             )
         if self.swap[1] - self.swap0 > SWAP_GROWTH_MB:
@@ -1152,7 +1170,7 @@ class Engine:
                 time.sleep(0.1)
             if left[0]:
                 Engine.stuck = True
-                pids = " ".join(map(str, left[0]))
+                pids = Engine.stuck_pids = " ".join(map(str, left[0]))
                 say(
                     f"WARNING: the model server may still run (pid {pids}). Look with: ps -p {pids.replace(' ', ',')}"
                 )
@@ -1727,8 +1745,14 @@ def main() -> int:
             Engine.active.stop()
         for r in results:
             show(facts, r)
-    stops = [x["stop"] for r in results for x in (r, *r["tables"])]
-    return 1 if set(stops) - {"none"} else 0
+    if Engine.stuck:
+        say(
+            f"STOP: the model server of this speed check still runs. Stop it with: kill {Engine.stuck_pids}"
+        )
+        return 1
+    # The setup runs with the table cache "on". The extra read with "off" is only for comparison.
+    rows = [x for r in results for x in (r, *r["tables"]) if x.get("value") != "off"]
+    return 1 if any(x["stop"] != "none" for x in rows) else 0
 
 
 if __name__ == "__main__":

@@ -28,6 +28,8 @@ stops, before it installs, when a measured read speed is low for it.
                        more, on mains power), and set the limits from it. It
                        needs Splash 1.9.1 to be there. If it stops, nothing
                        is installed
+  --other-version    With --measure: measure with the Splash version that is
+                       there, also when it is not 1.9.1
   --skip-agent       Leave the small coding task out of the check
   -h, --help         Show this help
 EOF
@@ -40,16 +42,40 @@ step() { printf '\n== %s ==\n' "$*" >&2; }
 # Fast-forward only, no questions, no weaker TLS. Without a network, or with
 # local changes in the way, the copy that is here is used, and that is said.
 update_repo() {
-  local repo="$1"
+  local repo="$1" url
   # This variable would win over the option below.
   unset GIT_SSL_NO_VERIFY
-  GIT_TERMINAL_PROMPT=0 git -C "${repo}" -c http.sslVerify=true -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=30 pull --ff-only --quiet
+  # So would a setting for one address, such as http.https://example.com/.sslVerify.
+  url="$(git -C "${repo}" ls-remote --get-url 2>/dev/null || true)"
+  if [[ "${url}" == *"://"* ]] \
+    && [[ "$(git -C "${repo}" -c http.sslVerify=true config --type=bool --get-urlmatch http.sslVerify "${url}" 2>/dev/null || true)" != true ]]; then
+    printf '[WARN] The git settings switch the TLS check off for the address of this repo, so the update was left out. Going on with the copy that is here.\n' >&2
+    return 1
+  fi
+  if ! GIT_TERMINAL_PROMPT=0 git -C "${repo}" -c http.sslVerify=true -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=30 pull --ff-only --quiet; then
+    printf '[WARN] The update did not work. Going on with the copy that is here.\n' >&2
+    return 1
+  fi
+}
+
+# Why the install does not go on after a speed check that stopped.
+after_a_stop() {
+  local here="$1" name="$2" other script
+  if python3 -I -B "${here}/candidate_setup.py" fit "${name}"; then
+    printf 'After you fixed the reason, run the same command again. You can also leave out --measure: the setup then installs with limits from an assumed speed.'
+    return 0
+  fi
+  for other in glimmer thinkingcap; do
+    [[ "${other}" == "${name}" ]] || break
+  done
+  printf -v script '%q' "${here}/laptop-setup.sh"
+  printf '%s does not fit beside what is open: close apps and run the same command again, or install the other one: bash %s %s' "${name}" "${script}" "${other}"
 }
 
 # Everything is in one function, so an update that replaces this file while it
 # runs cannot change what bash reads next.
 main() {
-  local here repo name="" dry=0 check_only=0 update=1 measure=0 speed="" file="" agent=1
+  local here repo name="" dry=0 check_only=0 update=1 measure=0 other_version=0 speed="" file="" agent=1
   local original=("$@")
   here="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
   repo="$(dirname "${here}")"
@@ -63,6 +89,7 @@ main() {
       --check-only) check_only=1 ;;
       --no-update) update=0 ;;
       --measure) measure=1 ;;
+      --other-version) other_version=1 ;;
       --skip-agent) agent=0 ;;
       --read-speed)
         [[ $# -ge 2 ]] || bad_usage "--read-speed needs a number."
@@ -90,6 +117,9 @@ main() {
   if (( measure == 1 )) && { (( dry == 1 )) || [[ -n "${speed}${file}" ]]; }; then
     bad_usage "--measure does not go with --dry-run, --read-speed or --speed-file."
   fi
+  if (( other_version == 1 && measure == 0 )); then
+    bad_usage "--other-version goes only with --measure."
+  fi
 
   if (( dry == 0 && check_only == 0 && update == 1 )) && [[ "${LAPTOP_SETUP_UPDATED:-0}" != 1 ]]; then
     step "Update"
@@ -102,8 +132,6 @@ main() {
         LAPTOP_SETUP_UPDATED=1 exec bash "${here}/laptop-setup.sh" ${original[@]+"${original[@]}"}
       fi
       printf '[INFO] Up to date.\n' >&2
-    else
-      printf '[WARN] The update did not work. Going on with the copy that is here.\n' >&2
     fi
   fi
 
@@ -132,17 +160,17 @@ main() {
 
     if (( measure == 1 )); then
       # What would stop the install is said before the long run, not after it. An old
-      # result that says "did not fit" ends this look too; that one is for the speed check.
-      local look
-      if ! look="$("${setup[@]}" --install-omp --dry-run 2>&1 >/dev/null)" && [[ "${look}" == *"The real run would stop here:"* ]]; then
-        printf '%s\n' "${look}" >&2
-        die "Nothing was measured and nothing was installed."
-      fi
+      # result of the speed check plays no part: it is measured again now.
+      "${setup[@]}" --install-omp --dry-run --ignore-result >/dev/null || die "Nothing was measured and nothing was installed."
       # First: it looks at power, memory and the Splash version before it downloads, and
       # an old result that says "did not fit" would stop the install. The install then
       # finds the files and the new result by itself.
       step "Measure the read speed"
-      python3 -I -B "${here}/speed-check.py" --only "${name}" --yes || die "The speed check stopped (see above). Nothing was installed. If memory, swap or memory pressure was the reason, the model does not fit beside what is open: close apps and run the same command again, or install the other one. After any other stop you can also leave out --measure: the setup then installs with limits from an assumed speed."
+      local speed_check=(python3 -I -B "${here}/speed-check.py" --only "${name}" --yes)
+      if (( other_version == 1 )); then
+        speed_check+=(--other-version)
+      fi
+      "${speed_check[@]}" || die "The speed check stopped (see above). Nothing was installed. $(after_a_stop "${here}" "${name}")"
     fi
 
     step "Install ${name}"

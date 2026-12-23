@@ -38,7 +38,7 @@ The [candidate setup](candidate-setup.md) uses this same folder, so nothing is d
 4. If the engine reports the Neural Engine part of `glimmer` as `refused`, `no_gain` or `unavailable` after the warm-up, loads it once more with a new calibration.
 5. Reads the 55K text two more times with `thinkingcap`, each from a fresh load, with `--ple-file-cache off` and then `on`.
 6. Prints the block of a model as soon as it is done. If something stops, the block has the numbers up to there.
-7. Writes the cold reading speeds of the model to `speed-<name>.json` in its folder. The candidate setup works out its limits from it. The file has numbers and fixed words only; one word says how the run ended: `none` (no stop), `memory`, `swap`, `pressure` or `other`. A run that did not get to the end replaces no older result, unless it showed that the model does not fit (`memory`, `swap` or `pressure`). The `on` load of step 5 counts for that too. Ctrl-C writes nothing.
+7. Writes the cold reading speeds of the model to `speed-<name>.json` in its folder. The candidate setup works out its limits from it. The file has numbers and fixed words only; one word says how the run ended: `none` (no stop), `memory`, `swap`, `pressure` or `other`. A run that did not get to the end replaces no older result, unless it showed that the model does not fit (`memory`, `swap` or `pressure`). The `on` load of step 5 counts for that too. The `off` load is only for comparison: a stop in it is not a failure of the run. Ctrl-C writes nothing.
 
 A model is stopped when swap grows by more than 50 MB, memory pressure leaves normal, or the engine takes more than 20.5 GiB or its memory cannot be read. It is also stopped when the Mac is not on mains power after a timed read. It is not loaded again after that. Ctrl-C stops and unloads; a second Ctrl-C does it faster.
 
@@ -54,7 +54,7 @@ It needs no admin rights, changes no settings and does not touch an existing ins
 | `neural` | `on:0.56` is the Neural Engine's share of the split layers; `off` for models without dense layers, such as `thinkingcap`; `off:unsupported` means it cannot be used here; `pending` means the engine had not decided. Other words are the engine's own |
 | `recalibrated` | `no` (not needed, or it cannot help), `helped`, `no_help`, `undecided`, `no_flag` (this Splash has no such option), or `failed` (the engine ended, so the model was measured without it) |
 | `table_rows` | Rows read from the n-gram table so far. Over 0 means the table is in use; `-` for a model without one |
-| `peak_gib`, `wired_gib`, `resident_gib` | Highest footprint, wired and resident memory of the engine |
+| `peak_gib`, `wired_gib`, `resident_gib` | Highest footprint, wired and resident memory of the engine. For the footprint also the highest value that macOS kept, so a short peak counts |
 | `wired_rise_gib` | Highest rise of the whole Mac's wired memory since before the load |
 | `swap_mb` | Swap in use before the load / after |
 | `cached` | Prompt tokens of the first read that came from the cache. Over 512 it was not a cold read, and its reading speed is left out |
@@ -80,5 +80,5 @@ The block has no names, paths or addresses.
 | `--yes` | Download without the question |
 | `--dir`, `--port` | Another folder or port |
 | `--skip-power-check` | For a desktop Mac: no check for mains power or Low Power Mode |
-| `--other-version` | Measure with another Splash version. The candidate setup does not use such a result |
+| `--other-version` | Measure with another Splash version. The candidate setup uses such a result only while that version is installed |
 | `--keep-log` | Keep the engine's log. It holds local paths, so do not share it |
