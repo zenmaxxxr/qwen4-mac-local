@@ -1,0 +1,120 @@
+# Candidate setup: a local coding agent on a 36 GB Mac
+
+This installs one of two candidate models with Splash and omp, for a 36 GB Apple-silicon Mac on which other apps stay open. One of them is the default; the other one is installed on request, by its name.
+
+| Name | Model | Download |
+|---|---|---|
+| `glimmer` | Muse Glimmer 1.5 30B, INT4 Q4_K, with its INT4 draft | 16.24 GiB |
+| `thinkingcap` | ThinkingCap-Qwen4-35B-A3B, RCO Q3_K, with the DFlash2 draft | 36.48 GiB |
+
+## The one command
+
+```bash
+bash ~/qwen4-mac-local/scripts/laptop-setup.sh
+```
+
+This installs the default and prints its name first. For the other one, on request, put its name at the end: `laptop-setup.sh <name>`. The default is set in one place, `DEFAULT_PROFILE` in `scripts/candidate_setup.py`. Without a copy of this repo yet: `git clone https://github.com/zenmaxxxr/qwen4-mac-local.git ~/qwen4-mac-local` first.
+
+It does this, in this order:
+
+1. Looks if a model server runs. If so it stops there and says how to end it. It never stops a server that it did not start.
+2. Updates this repo (`git pull --ff-only`). If that fails it says so and goes on with the copy you have.
+3. Installs the setup: `setup-qwen4-local.sh --install-omp` with `--profile <name>`, or with `--default-candidate` when you gave no name.
+4. Checks it: starts the server, reads about 7K tokens cold and once more, gives omp one small coding task, stops the server, and prints one table. Copy the lines from `BEGIN` to `END`.
+
+Close big apps first: the check needs 21 GiB of free memory. Splash 1.9.1 or later is installed with Homebrew when it is missing. omp needs [Bun](https://bun.sh) 1.4.4 or later: `brew install oven-sh/bun/bun`.
+
+See first what it would do. This changes nothing, and it fails when the install would fail:
+
+```bash
+bash ~/qwen4-mac-local/scripts/laptop-setup.sh --dry-run
+```
+
+| Option | Use |
+|---|---|
+| `--check-only` | Only step 4 (no update, no install) |
+| `--no-update` | Leave out step 2 |
+| `--measure` | After the install also run the [speed check](speed-check.md) for this model (30 minutes or more, on mains power) and set the limits from it |
+| `--read-speed <n>` | Use this cold read speed, in tokens per second |
+| `--speed-file <path>` | Use this result file of the speed check, when it is not in the speed check's own folder |
+| `--skip-agent` | Leave out the coding task |
+
+Daily use: `qwen4-splash-start`, then `omp-qwen4`, then `qwen4-splash-stop`.
+
+## What is installed
+
+- **Model files** in `~/.cache/qwen4-speed-check`, the folder of the speed check, so a model it downloaded is used again. Repo, revision, size and sha256 of each file are pinned in `scripts/speed-check.py`, and only there. A wrong size or sha256 stops the install before any file of the setup is written.
+- **The engine's settings**, also from `scripts/speed-check.py`, so the installed setup is the one that was measured: 256K context (262,144 tokens), one request at a time, `--max-memory 20G`, on `127.0.0.1` only.
+- **omp 19.8.9** through Bun, when omp is missing or older. A newer omp is kept, with a warning.
+- **omp settings** in `~/.config/qwen4-splash/omp`: thinking level `xhigh` for every role, the local server only, and no request limit in omp. The add-on `keep-task.ts` puts your own messages back in view after omp shortened the conversation.
+- **One instruction** in `~/.omp/agent/model-instructions/qwen4-mac-local.md`. It asks this model to check each requirement before it finishes. omp reads such files from that folder only. It names this model, so other models do not get it. If a file of that name is there with other content, the installer keeps it in `~/.local/state/qwen4-splash/backups`, prints both paths and writes its own. Installing one of the Qwen4 profiles removes the file only if it is still exactly what the installer wrote; if you changed it, it stays and the installer says so.
+
+For all other files the [file rules](work-laptop-setup.md#files-and-no-clobber-rules) of the installer hold: a file it did not write is never replaced, and what it replaces is backed up. `--update-profile` works too; it keeps the model.
+
+| Setting | Value |
+|---|---|
+| Context | 262,144 tokens |
+| Requests at a time | 1 |
+| Engine memory cap | 20 GiB |
+| Thinking level | `xhigh` |
+| Longest answer | 65,536 tokens |
+| omp retries (`retry.maxRetries`) | 0: a server that does not answer is an error, not a longer wait |
+| Shrink point | 60,000 to 180,000 tokens, from the read speed |
+| First-token timeout | 600, 900 or 1,200 s, from the read speed, see [below](#the-limits-from-the-read-speed) |
+
+## Memory: the 20.5 GiB rule
+
+The engine's cap is 20 GiB. The check looks at the engine's memory every second. Over 20.5 GiB it stops the server and prints `MEMORY TOO HIGH` as a failure. It also stops when swap grows by more than 50 MB or memory pressure leaves normal. The server keeps its memory until you run `qwen4-splash-stop`: `--idle-release` is `off`, as in the measured setup.
+
+## The limits, from the read speed
+
+omp shortens ("compacts") a conversation at a set size, the shrink point. After that, or after a restart, the engine may have to read the whole request again without its cache. If that takes longer than omp's wait for the first token, the turn is lost. So both numbers come from the cold read speed `v` of your Mac:
+
+- `L = 0.8 x timeout x v` is what a cold read can cover, with 20% to spare.
+- The shrink point is the lower of `L - 22,000` and `L / 1.22`, rounded down to a full 1,000 (to a full 10,000 when the speed is only assumed), and never above 180,000. A request can be that much longer than the point.
+- The timeout is the shortest of 600, 900 and 1,200 s with which the point reaches 180,000. If none does, it is 1,200 s, and the point is what that allows. A lower point means that omp shortens the conversation more often.
+- If the point is below 60,000 even with 1,200 s, the model is too slow on this Mac for this setup. The installer says so and installs nothing.
+
+Where `v` comes from, first match first:
+
+1. `--read-speed <n>`, given in this call.
+2. `--speed-file <path>`, a result file of the speed check. It must be readable, for this model and from this Mac; otherwise the installer stops.
+3. The result file that the speed check left in its own folder (`speed-<name>.json`). If it cannot be used, for the same reasons, the installer warns and goes on to the next source.
+4. An assumption for this class of Mac: 170 tokens/s for `glimmer`, 700 tokens/s for `thinkingcap`. This is only a start value until the Mac is measured. The output and `local.yml` then say that the limits are an estimate, how long the screen can stay silent, and the command that measures the speed.
+
+From a result file it takes the largest cold read, about 110K tokens, and the slowest one if there are more. It warns when the speed check saw more than 20.5 GiB of engine memory.
+
+After the speed check, run the one command again, or `setup-qwen4-local.sh --update-profile`. Both take the measured speed by themselves, with no extra option. `--update-profile` keeps a speed you once gave with `--read-speed` or `--speed-file` only while there is no usable result file in the speed check's folder.
+
+| Read speed | Timeout | Shrink point | Longest silent read |
+|---|---|---|---|
+| 700 tokens/s, assumed or measured | 600 s | 180,000 tokens | about 6 minutes |
+| 170 tokens/s, assumed | 1,200 s | 130,000 tokens | about 16 minutes |
+| 170 tokens/s, measured | 1,200 s | 133,000 tokens | about 16 minutes |
+| 110 tokens/s | 1,200 s | 83,000 tokens | about 16 minutes |
+
+The longest silent read is the shrink point plus 22,000 tokens, or times 1.22 if that is more, at the read speed. It is never more than 80% of the timeout, so 16 minutes at most.
+
+A longer wait also means that omp takes longer to notice a server that is stuck. omp itself does not retry, but its client tries each request twice, so the error can take two timeouts: 40 minutes at most.
+
+### When the default is slow on this Mac
+
+If you gave no name, the speed was measured (not assumed, not given with `--read-speed`) and the shrink point would be below 75,000, nothing is installed. The message has the measured speed, the point, the command for the other one, and the command that installs the default anyway, by its name. With a name, a setup is installed down to the 60,000 above. After `--measure` the setup is there already; then it keeps the limits it had until you choose.
+
+## What it leaves alone
+
+No admin rights, no system settings, no start at login. It uses the proxy and CA settings of your shell as they are, never turns off a TLS check, and does not touch other software or the network setup. If a download is blocked, it stops and says so; ask the people who run your network.
+
+The table has numbers and fixed words only. The logs `check-server.log` and `check-omp.log` in `~/.local/state/qwen4-splash` hold local paths, so do not share them.
+
+## Remove it
+
+Stop the server, remove the start script (then the speed check may delete the model files), and delete the rest. The line with `shasum` removes the instruction only if you did not change it; it prints `FAILED` and keeps the file if you did. A file of yours that it replaced is in `~/.local/state/qwen4-splash/backups`.
+
+```bash
+qwen4-splash-stop
+rm ~/.local/bin/qwen4-splash-start ~/.local/bin/qwen4-splash-stop ~/.local/bin/omp-qwen4
+shasum -a 256 -c ~/.local/state/qwen4-splash/instruction.sha256 && rm ~/.omp/agent/model-instructions/qwen4-mac-local.md
+rm -r ~/.config/qwen4-splash
+python3 ~/qwen4-mac-local/scripts/speed-check.py --remove
+```

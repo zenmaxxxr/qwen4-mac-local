@@ -42,6 +42,8 @@ Want to run one quick 5-minute benchmark round with your own assistant and bring
 
 Want to measure the reading and writing speed of two candidate models on a 36 GB Mac? See [docs/speed-check.md](docs/speed-check.md).
 
+Want to install one of those two models with omp on a 36 GB Mac, with other apps open? See [docs/candidate-setup.md](docs/candidate-setup.md).
+
 ## License
 
 Apache-2.0 — see [LICENSE](LICENSE).

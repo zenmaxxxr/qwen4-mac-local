@@ -12,7 +12,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: bash -n scripts/setup-qwen4-local.sh
+      - run: bash -n scripts/setup-qwen4-local.sh && bash -n scripts/laptop-setup.sh
+      - run: python3 -m py_compile scripts/speed-check.py scripts/candidate_setup.py scripts/candidate_check.py
       - run: python3 -m py_compile scripts/bench-36gb.py && python3 scripts/bench-36gb.py --dry-run
       - run: python3 -c "import json; json.load(open('profiles/winning_base_profile.json'))"
       - run: pip install pytest && pytest -q

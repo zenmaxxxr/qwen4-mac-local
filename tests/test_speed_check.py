@@ -497,6 +497,45 @@ def test_whole_run_shows_no_private_text(whole) -> None:
         assert not [t for t in texts if canary in t], canary
 
 
+def test_whole_run_writes_the_cold_reads_for_the_installer(whole) -> None:
+    mac, res, _ = whole
+    model, shown = "", {}
+    for r in fields(res.stdout):
+        model = r.get("model", model)
+        if "size" in r:
+            shown.setdefault(model, []).append((r["size"], float(r["read_tps"])))
+    assert sorted(shown) == ["glimmer", "qwen4", "thinkingcap"]
+    for name, reads in shown.items():
+        d = json.loads((mac.root / f"speed-{name}.json").read_text())
+        assert [(c["size"], c["read_tps"]) for c in d.pop("cold_reads")] == reads
+        assert d.pop("peak_gib") >= 0
+        assert d == {
+            "schema": 1,
+            "model": name,
+            "chip": "Apple M3 Pro",
+            "memory_gb": 36,
+            "splash": "1.9.1",
+            "stop": "none",
+        }
+    assert not list(mac.root.glob("*.part"))
+
+
+def test_a_run_cut_short_keeps_the_old_result(tmp_path: Path) -> None:
+    sc = load_script()
+    facts = {"chip": "Apple M3 Pro", "memory_gb": 36, "engine": "1.9.1"}
+    cold = {"prompt": 7000, "read_s": 10.0, "cached": 128}
+    row = sc.new_row("glimmer", peak={"footprint": 19 * GIB})
+    row["sizes"] = [{"label": "7K", "cold": cold}, {"label": "55K"}]
+    sc.save_result(tmp_path, facts, row)
+    path = tmp_path / "speed-glimmer.json"
+    before = path.read_text()
+    assert json.loads(before)["cold_reads"] == [{"size": "7K", "read_tps": 700.0}]
+    sc.save_result(tmp_path, facts, {**row, "stop": "interrupted"})
+    warm = {"label": "7K", "cold": {**cold, "cached": 6000}}
+    sc.save_result(tmp_path, facts, {**row, "sizes": [warm]})
+    assert path.read_text() == before
+
+
 def test_block_format_is_stable() -> None:
     sc = load_script()
     facts = {
@@ -1180,6 +1219,18 @@ def test_remove_deletes_only_its_folder(mac: Mac) -> None:
         r"Deleting ~/.cache/qwen4-speed-check: \d+ files, [\d.]+ GiB", res.stderr
     )
     assert not mac.root.exists() and mac.root.parent.exists()
+    assert snapshot(mac.home) == before
+
+
+def test_remove_keeps_the_model_of_an_installed_setup(mac: Mac) -> None:
+    mac.engine(fail_loads=[0])
+    mac.run("--yes", "--only", "thinkingcap")
+    start = mac.home / ".local/bin/qwen4-splash-start"
+    text = start.read_text().replace("local-llm-lab/models", ".cache/qwen4-speed-check")
+    start.write_text(text)
+    before = snapshot(mac.home)
+    res = mac.run("--remove")
+    assert res.returncode == 1 and "nothing was deleted" in stops(res)[0]
     assert snapshot(mac.home) == before
 
 

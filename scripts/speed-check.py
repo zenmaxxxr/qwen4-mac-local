@@ -349,7 +349,10 @@ def splash_running() -> bool:
 
 
 # --- the folder ---
+# The cold reads of each model, for setup-qwen4-local.sh.
+RESULTS = {name: f"speed-{name}.json" for name in SETUPS}
 KNOWN = {MARKER, "lock", "files", "run", "engine.log", ".DS_Store"}
+KNOWN |= {f"{name}{end}" for name in RESULTS.values() for end in ("", ".part")}
 
 
 def is_ours(root: Path) -> bool:
@@ -439,6 +442,11 @@ def remove(root: Path) -> None:
     if not is_ours(root):
         raise Refused(
             f"{shown(root)} was not made by this script; nothing was deleted."
+        )
+    if installed()[1].resolve() == root.resolve():
+        raise Refused(
+            "the installed qwen4 setup loads its model from this folder; nothing was deleted. "
+            "To delete it anyway, move ~/.local/bin/qwen4-splash-start away first."
         )
     with locked(root):
         if pid := left_over(root):
@@ -648,18 +656,40 @@ def installed_runs(port: int) -> bool:
         return False
 
 
-def preflight(args: argparse.Namespace, root: Path, rows: list[dict]) -> dict:
-    """Every check, one line per problem. Changes nothing."""
-    bad: list[str] = []
-    chip = re.match(
+def chip_name() -> str:
+    """Such as "Apple M3 Pro"; empty when unknown."""
+    found = re.match(
         r"Apple M\d+( (Pro|Max|Ultra))?",
         run("sysctl", "-n", "machdep.cpu.brand_string"),
     )
+    return found[0] if found else ""
+
+
+def memory_bytes() -> int:
+    memory = run("sysctl", "-n", "hw.memsize").strip()
+    return int(memory) if memory.isdigit() else 0
+
+
+def disk_free(folder: Path) -> int:
+    """Free bytes on the disk of this folder, which may not be there yet."""
+    while not folder.exists():
+        folder = folder.parent
+    df = re.search(r"\s\d+\s+\d+\s+(\d+)\s+\d+%", run("df", "-Pk", str(folder)))
+    return int(df[1]) * 1024 if df else 0
+
+
+def spare_gib(setups: list[str]) -> int:
+    """The engine keeps 10 GiB of the disk free, then its cache, then 2 GiB."""
+    return 12 + max(SETUPS[s]["cache_gib"] for s in setups)
+
+
+def preflight(args: argparse.Namespace, root: Path, rows: list[dict]) -> dict:
+    """Every check, one line per problem. Changes nothing."""
+    bad: list[str] = []
+    chip, total = chip_name(), memory_bytes()
     if not chip:
         raise Refused("this Mac has no Apple Silicon chip.")
-    memory = run("sysctl", "-n", "hw.memsize").strip()
-    total = int(memory) if memory.isdigit() else 0
-    facts: dict = {"chip": chip[0], "total": total, "memory_gb": round(total / GIB)}
+    facts: dict = {"chip": chip, "total": total, "memory_gb": round(total / GIB)}
     if facts["memory_gb"] < MIN_MEMORY_GB:
         bad.append(
             f"this Mac has {facts['memory_gb']} GB of memory; {MIN_MEMORY_GB} GB or more is needed."
@@ -675,13 +705,8 @@ def preflight(args: argparse.Namespace, root: Path, rows: list[dict]) -> dict:
             f"macOS {facts['macos']} is too old; {MIN_MACOS} or later is needed."
         )
 
-    # Spare room: the engine keeps 10 GiB of the disk free, then its cache, then 2 GiB.
-    spare = 12 + max(SETUPS[s]["cache_gib"] for s in args.setups)
-    folder = root
-    while not folder.exists():
-        folder = folder.parent
-    df = re.search(r"\s\d+\s+\d+\s+(\d+)\s+\d+%", run("df", "-Pk", str(folder)))
-    facts["disk_free"] = int(df[1]) * 1024 if df else 0
+    spare = spare_gib(args.setups)
+    facts["disk_free"] = disk_free(root)
     facts["to_download"] = missing_bytes(root, rows)
     need = facts["to_download"] / GIB + spare
     if facts["disk_free"] / GIB < need:
@@ -804,24 +829,39 @@ class Engine:
         args: argparse.Namespace,
         extra: tuple[str, ...],
     ) -> None:
-        self.setup, self.port, self.run_dir = SETUPS[name], args.port, root / "run"
-        self.peak = {"footprint": 0, "wired": 0, "resident": 0, "wired_rise": 0}
-        self.tree: dict[
-            int, str
-        ] = {}  # pid -> start time of every process of this server
-        if self.run_dir.exists():
-            shutil.rmtree(self.run_dir)  # an empty cache, so the first read is cold
+        run_dir = root / "run"
+        if run_dir.exists():
+            shutil.rmtree(run_dir)  # an empty cache, so the first read is cold
         for d in ("home", "cache"):
-            (self.run_dir / d).mkdir(parents=True, mode=0o700)
+            (run_dir / d).mkdir(parents=True, mode=0o700)
         env = {
             # Its own HOME: the engine's data and locks stay away from an existing install.
-            "HOME": str(self.run_dir / "home"),
+            "HOME": str(run_dir / "home"),
             "PATH": "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin",
             "LANG": "en_US.UTF-8",
             "HF_HUB_OFFLINE": "1",
             "NO_PROXY": "127.0.0.1,localhost",
             "no_proxy": "127.0.0.1,localhost",
         }
+        cmd = [str(find("splash")), *command(name, root, models, args.port, extra)]
+        log = root / "engine.log" if args.keep_log else Path(os.devnull)
+        self.launch(SETUPS[name], args.port, run_dir, cmd, env, log)
+
+    def launch(
+        self,
+        setup: dict,
+        port: int,
+        run_dir: Path,
+        cmd: list[str],
+        env: dict[str, str],
+        log: Path,
+    ) -> None:
+        """Starts cmd as a child, after a look at the memory state. stop() deletes run_dir."""
+        self.setup, self.port, self.run_dir = setup, port, run_dir
+        self.peak = {"footprint": 0, "wired": 0, "resident": 0, "wired_rise": 0}
+        self.tree: dict[
+            int, str
+        ] = {}  # pid -> start time of every process of this server
         self.swap0, level = swap_and_pressure()
         if level != 1:
             raise Stopped(f"memory pressure is not normal (level {level})")
@@ -833,11 +873,7 @@ class Engine:
         self.file_pages = [pages.get("File-backed pages", 0)] * 2
         self.blind = 0  # looks in a row for which ps failed
         self.load_s: float | None = None  # from the launch to the first answer
-        cmd = [str(find("splash")), *command(name, root, models, self.port, extra)]
-        with (
-            SIGNALS.hold(),
-            open(root / "engine.log" if args.keep_log else os.devnull, "ab") as out,
-        ):
+        with SIGNALS.hold(), open(log, "ab") as out:
             self.t0 = time.monotonic()
             self.proc = subprocess.Popen(
                 cmd,
@@ -1298,6 +1334,35 @@ def new_row(name: str, **more: object) -> dict:
     return {**row, "sizes": [], "tables": [], **more}
 
 
+def save_result(root: Path, facts: dict, row: dict) -> None:
+    """The cold reads of one model as a small file, from which setup-qwen4-local.sh works out its
+    limits. Like the block it holds numbers and fixed words only. A cut-short run changes nothing."""
+    colds = [(s["label"], s.get("cold")) for s in row["sizes"]]
+    reads = [
+        {"size": label, "read_tps": round(c["prompt"] / max(c["read_s"], 1e-3), 1)}
+        for label, c in colds
+        if c and not not_cold(c)
+    ]
+    if not reads or row["stop"] == "interrupted":
+        return
+    data = {
+        "schema": 1,
+        "model": row["name"],
+        "chip": facts["chip"],
+        "memory_gb": facts["memory_gb"],
+        "splash": facts["engine"],
+        "peak_gib": round(row["peak"]["footprint"] / GIB, 2),
+        "stop": row["stop"],
+        "cold_reads": reads,
+    }
+    path = root / RESULTS[row["name"]]
+    try:
+        part_of(path).write_text(json.dumps(data, indent=1) + "\n")
+        os.replace(part_of(path), path)
+    except OSError:
+        say(f"{row['name']}: the result file could not be written")
+
+
 def measure_all(
     args: argparse.Namespace, root: Path, facts: dict, results: list[dict]
 ) -> None:
@@ -1306,6 +1371,7 @@ def measure_all(
         row = new_row(name)
         results.append(row)
         measure(row, args, root, facts)
+        save_result(root, facts, row)
         if SIGNALS.raised:
             raise Interrupted
         # Extra, after the model's own numbers, so a failure here costs none of them.
