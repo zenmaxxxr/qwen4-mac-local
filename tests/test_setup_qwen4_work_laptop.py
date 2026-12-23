@@ -1190,7 +1190,7 @@ def test_broken_python_fails_closed(tmp_path: Path) -> None:
     _write_exe(
         tmp_path / "fakebin" / "python3",
         f"""#!/usr/bin/env bash
-if [[ "${{1:-}}" == "-I" && ( "${{5:-}}" == "base" || "${{5:-}}" == "draft" ) ]]; then exit 1; fi
+if [[ "${{1:-}}" == "-I" && ( "${{6:-}}" == "base" || "${{6:-}}" == "draft" ) ]]; then exit 1; fi
 exec "{sys.executable}" "$@"
 """,
     )
