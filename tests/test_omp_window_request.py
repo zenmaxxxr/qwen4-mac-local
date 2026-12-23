@@ -134,7 +134,8 @@ def in_the_window(launcher: Path, env: dict[str, str], cwd: Path) -> None:
     fcntl.ioctl(side, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
     job = subprocess.Popen(
         [str(launcher), "--extension", env["WATCH_TS"]],
-        env=env,
+        # A shell setting that wins over local.yml in omp; the launcher has to stop it.
+        env={**env, "PI_INTENT_TRACING": "1"},
         cwd=cwd,
         stdin=side,
         stdout=side,

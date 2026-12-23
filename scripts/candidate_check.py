@@ -429,6 +429,11 @@ def check(name: str, agent: bool) -> int:
             sc.say(
                 "To use the setup: qwen4-splash-start, then omp-qwen4 in your project folder."
             )
+            # The launcher says this too, but omp's window clears the screen.
+            sc.say(
+                "omp runs commands and changes files without asking, unless you set tools.approvalMode "
+                "in your own omp settings. Commit your work first."
+            )
         if earlier := earlier_setup():
             sc.say(
                 f"To go back to the setup you had before ({earlier}), stop the server with "

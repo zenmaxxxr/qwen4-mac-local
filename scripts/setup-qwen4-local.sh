@@ -153,6 +153,8 @@ OVERLAY_LIMITS=""
 OVERLAY_END=""
 LAUNCH_EXTRA_FILES=""
 LAUNCH_EXTRA_ARGS=""
+LAUNCH_EXTRA_ENV=""
+LAUNCH_NOTE=""
 
 # Paths this script writes. Our omp overlay + extension live in our own
 # directory and are loaded only by omp-qwen4 (--config / --extension), so
@@ -3196,7 +3198,7 @@ MODEL="${OMP_MODEL_REF}"
 OMP_ARGS+=(--model "\${MODEL}")
 unset PI_SMOL_MODEL PI_SLOW_MODEL PI_PLAN_MODEL PI_CONFIG_FILES
 # Set, not unset: omp fills unset names from a .env file in this folder.
-export QWEN4_CHECK=0
+export QWEN4_CHECK=0${LAUNCH_EXTRA_ENV}
 if [[ "\${OFFLINE}" == "1" ]]; then
   OMP_ARGS+=(--offline)
 fi
@@ -3353,7 +3355,7 @@ if [[ "\${COMMAND}" == models ]]; then
 fi
 if [[ ! -t 0 || ! -t 1 ]]; then
   printf '[INFO] If the model sends nothing, omp stops with an error after at most $(( 2 * FIRST_EVENT_TIMEOUT_S / 60 )) minutes (2 tries of ${FIRST_EVENT_TIMEOUT_S} s). Then the server is stuck or overloaded: read ~/.local/state/qwen4-splash/splash.log and ~/.omp/logs.\n' >&2
-fi
+fi${LAUNCH_NOTE}
 exec omp "\${COMMAND}" "\${OMP_ARGS[@]}" \${args[@]+"\${args[@]}"}
 EOF
 }
@@ -3452,6 +3454,9 @@ load_candidate() {
   OVERLAY_END+=$'\n  renderMermaid: false\n  renderSvg: false\n  renderEmbeds: false\n  reactions: false\n  autoGraph: "off"'
   LAUNCH_EXTRA_FILES=' "${QWEN4_OMP_DIR}/keep-task.ts"'
   LAUNCH_EXTRA_ARGS=' --extension "${QWEN4_OMP_DIR}/keep-task.ts" --no-title'
+  # In omp this variable wins over tools.intentTracing of local.yml.
+  LAUNCH_EXTRA_ENV=$'\nexport PI_INTENT_TRACING=0'
+  LAUNCH_NOTE=$'\n'"printf '[INFO] omp runs commands and changes files without asking, unless you set tools.approvalMode in your own omp settings. Commit your work first.\n' >&2"
 }
 
 # The speed, the point, the timeout and why. In the plan, at the end of an
