@@ -4,10 +4,35 @@ on:
     branches: [main]
   pull_request:
 jobs:
+  # Every test file runs in exactly one part; a file that no part names runs in "rest".
+  tests:
+    name: tests (${{ matrix.part }})
+    runs-on: macos-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: candidate
+            files: tests/test_candidate_setup.py
+          - part: work-laptop
+            files: tests/test_setup_qwen4_work_laptop.py
+          - part: rest
+            files: tests --ignore=tests/test_candidate_setup.py --ignore=tests/test_setup_qwen4_work_laptop.py
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pytest && pytest -q ${{ matrix.files }}
   verify:
+    needs: tests
+    # Without this the job is skipped when a test fails, and GitHub takes a skipped check as passed.
+    if: always()
     runs-on: macos-latest
     timeout-minutes: 25
     steps:
+      - run: test "${{ needs.tests.result }}" = success
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
@@ -16,4 +41,3 @@ jobs:
       - run: python3 -m py_compile scripts/speed-check.py scripts/candidate_setup.py scripts/candidate_check.py scripts/work-ab.py scripts/work_ab_tasks.py
       - run: python3 -m py_compile scripts/bench-36gb.py && python3 scripts/bench-36gb.py --dry-run
       - run: python3 -c "import json; json.load(open('profiles/winning_base_profile.json'))"
-      - run: pip install pytest && pytest -q

@@ -32,7 +32,9 @@ python3 -I -B ~/qwen4-mac-local/scripts/work-ab.py summarize
 
 It reads the files that each run saves in `~/.local/state/qwen4-work-ab`. You can also name files with blocks that you copied; the same block counts once.
 
-Side a is the baseline (`--baseline`, default `glimmer`), side b the one you try (`--variant`, default `36gb-tight`). Both take `glimmer`, `thinkingcap`, `36gb-tight` or a name from [`profiles/work-ab-variants.json`](../profiles/work-ab-variants.json). For variants of your own, copy that file and give it with `--config`. For one try, change side b on the command line: `--extra-splash-flag=--FLAG=VALUE`, `--thinking-budget N`, `--role-level ROLE=LEVEL`, `--omp-overlay-patch FILE`.
+Side a is the baseline (`--baseline`; without it, the setup that the installer takes when you name none). Side b is the one you try (`--variant`; without it, `36gb-tight`).
+
+Both take `glimmer`, `thinkingcap`, `36gb-tight` or a name from [`profiles/work-ab-variants.json`](../profiles/work-ab-variants.json). For variants of your own, copy that file and give it with `--config`. For one try, change side b on the command line: `--extra-splash-flag=--FLAG=VALUE`, `--thinking-budget N`, `--role-level ROLE=LEVEL`, `--omp-overlay-patch FILE`.
 
 ## What it does, and what it does not
 

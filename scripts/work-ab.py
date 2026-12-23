@@ -5,7 +5,7 @@ Each run gives omp the same made-up tasks with setup a (the baseline) and then w
 other way round: which one goes first changes every day, and so does the order of the tasks. Only a
 task that both finished counts, as one pair. It prints one block of numbers and fixed words to copy.
 
-  python3 -I -B scripts/work-ab.py run                      glimmer against 36gb-tight
+  python3 -I -B scripts/work-ab.py run                      the usual setup against 36gb-tight
   python3 -I -B scripts/work-ab.py run --dry-run            the plan and every check; starts nothing
   python3 -I -B scripts/work-ab.py run --baseline 36gb-tight --variant tight-low
   python3 -I -B scripts/work-ab.py summarize [FILE ...]     add up several days, and the rule's verdict
@@ -910,7 +910,7 @@ def options() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Compare two local model setups on the same small coding tasks.")
     sub = ap.add_subparsers(dest="action", required=True)
     run = sub.add_parser("run", help="run the tasks with both setups")
-    run.add_argument("--baseline", default="glimmer", metavar="NAME", help="side a (default: glimmer)")
+    run.add_argument("--baseline", default=cc.cs.DEFAULT_PROFILE, metavar="NAME", help="side a (without it: the setup that is installed when none is named)")
     run.add_argument("--variant", default="36gb-tight", metavar="NAME", help="side b (default: 36gb-tight)")
     run.add_argument("--config", type=Path, default=CONFIG, help="JSON file with more setups")
     run.add_argument("--extra-splash-flag", action="append", default=[], metavar="--FLAG=VALUE", help="for side b; write --extra-splash-flag=--FLAG=VALUE")
