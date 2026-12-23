@@ -67,6 +67,7 @@ MIN_PAIRS = 60  # no verdict before
 MIN_DAYS = 3  # and not from fewer days
 MAX_NET_LOST = 3  # tasks b may lose more than it wins, to become the default
 SURE_NET_LOST = 7  # from here a stays
+MIN_PASSED = Fraction(1, 2)  # of its tasks b has to solve to win
 TIME_SHARE = Fraction(2, 3)  # b's median time may be at most this part of a's
 
 # --- the setups ---
@@ -259,13 +260,19 @@ def hub_cache() -> Path:
         return Path(given).expanduser()
     if given := os.environ.get("HF_HOME"):
         return Path(given).expanduser() / "hub"
+    if given := os.environ.get("XDG_CACHE_HOME"):
+        return Path(given).expanduser() / "huggingface/hub"
     return sc.home() / ".cache/huggingface/hub"
 
 
 def no_tokenizer() -> bool:
-    """Splash takes the tokenizer of Qwen4 not from the model folder but from this cache, and the
-    server here is offline."""
-    return not any(hub_cache().glob("models--Qwen--Qwen4-35B-A3B/snapshots/*/tokenizer-compat/tokenizer.json"))
+    return not (hub_cache() / TOKENIZER / "tokenizer.json").is_file()
+
+
+def copy_tokenizer(hub: Path) -> None:
+    """Splash takes the tokenizer of Qwen4 not from the model folder but from the Hugging Face cache,
+    and notes there that it uses it. So it gets a cache of its own, with a copy."""
+    shutil.copytree(hub_cache() / TOKENIZER, hub / TOKENIZER)
 
 
 def missing(setup: str, folder: Path) -> bool:
@@ -297,7 +304,32 @@ def locked(root: Path):
 
 def clean(root: Path) -> None:
     for name in ("run", "side-a", "side-b", "tasks"):
-        shutil.rmtree(root / name, ignore_errors=True)
+        remove(root / name)
+
+
+def remove(folder: Path) -> None:
+    """Deletes a folder that a model could write in. Never follows a link, also not to open up a folder
+    that was locked: the TemporaryDirectory of older Pythons does."""
+    todo = [str(folder)]
+    while todo:
+        path = todo.pop()
+        with suppress(OSError):
+            os.chflags(path, 0, follow_symlinks=False)
+        if os.path.isdir(path) and not os.path.islink(path):
+            with suppress(OSError):
+                os.chmod(path, 0o700, follow_symlinks=False)
+                todo += [e.path for e in os.scandir(path)]
+    with suppress(RecursionError):
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+@contextmanager
+def task_folder(root: Path):
+    folder = Path(tempfile.mkdtemp(prefix="task-", dir=root / "tasks"))
+    try:
+        yield folder
+    finally:
+        remove(folder)
 
 
 def left_behind(root: Path) -> dict[int, str]:
@@ -336,6 +368,8 @@ def recover(root: Path) -> None:
         raise sc.Refused(f"it does not end. Look with: ps -p {','.join(map(str, pids))}")
 
 
+# The version that Splash 1.9.1 asks for.
+TOKENIZER = "models--Qwen--Qwen4-35B-A3B/snapshots/c93e56b88723044caa5fb44d752795e41f7a0cc8/tokenizer-compat"
 OUTSIDE = ("/usr/bin/open", "/usr/bin/osascript", "/bin/launchctl", "/usr/bin/crontab", "/usr/bin/at")
 
 
@@ -343,12 +377,16 @@ OUTSIDE = ("/usr/bin/open", "/usr/bin/osascript", "/bin/launchctl", "/usr/bin/cr
 def sandbox(writable: list[Path], port: int | None) -> list[str]:
     """A command in front of another one. It may write only in `writable`, reach nothing but our own
     model server, end only its own processes, start no other app, and not read this repo, which has the
-    hidden checks. It does not stop reading elsewhere: what is read can go to our model server only."""
+    hidden checks. It does not stop reading elsewhere: what is read can go to our model server only.
+    The folders themselves cannot be moved or replaced by a link: the next command would follow it."""
+    if any(p.is_symlink() for p in writable):
+        raise sc.Refused("a work folder was replaced by a link.")
     quoted = lambda p: json.dumps(str(p.resolve()), ensure_ascii=False)  # noqa: E731
     folders = " ".join(f"(subpath {quoted(p)})" for p in writable)
+    tops = " ".join(f"(literal {quoted(p)})" for p in writable)
     rules = [
         "(version 1)(allow default)",
-        f'(deny file-write*)(allow file-write* {folders} (subpath "/dev"))',
+        f'(deny file-write*)(allow file-write* {folders} (subpath "/dev"))(deny file-write* {tops})',
         "(deny network*)",
         f'(allow network* (remote ip "localhost:{port}"))' if port else "",
         "(deny signal)(allow signal (target same-sandbox))",
@@ -369,7 +407,8 @@ def sandbox_works(folder: Path) -> bool:
 
 
 class Box:
-    """Runs the code of the agent for a check: in the sandbox, without a network, with a time limit."""
+    """Runs the code of the agent for a check: in the sandbox, without a network, with a time limit.
+    Each run can write only in its own two folders, so nothing can wait for the files of the next one."""
 
     def __init__(self, root: Path) -> None:
         self.root = Path(tempfile.mkdtemp(prefix="check-", dir=root))
@@ -381,10 +420,11 @@ class Box:
     def run(self, cmd: list[str], cwd: Path, text: str = "") -> subprocess.CompletedProcess | None:
         if self.late > 1:  # code that hangs costs seconds, not minutes
             return None
+        tmp = self.folder()
         env = {
             "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
-            "HOME": str(self.root),
-            "TMPDIR": str(self.root),
+            "HOME": str(tmp),
+            "TMPDIR": str(tmp),
             "LANG": "en_US.UTF-8",
             "PYTHONDONTWRITEBYTECODE": "1",
         }
@@ -393,7 +433,7 @@ class Box:
             given.seek(0)
             try:
                 job = subprocess.Popen(
-                    [*sandbox([self.root], None), *cmd],
+                    [*sandbox([cwd, tmp], None), *cmd],
                     cwd=cwd, env=env, stdin=given, stdout=out,
                     stderr=subprocess.DEVNULL, start_new_session=True,
                 )  # fmt: skip
@@ -515,7 +555,8 @@ class Server(sc.Engine):
             "no_proxy": "127.0.0.1,localhost",
         }
         if v.setup == "qwen4":  # its HOME is empty, and the tokenizer is in the cache of the user
-            env["HF_HUB_CACHE"] = str(hub_cache())
+            env["HF_HUB_CACHE"] = str(run_dir / "hub")
+            copy_tokenizer(run_dir / "hub")
         cmd = [str(sc.find("splash")), *engine_command(v, models, root, port)]
         self.launch(sc.SETUPS[v.setup], port, run_dir, cmd, env, run_dir / "engine.log")
 
@@ -567,9 +608,11 @@ def loaded(side: dict, args: argparse.Namespace, root: Path, limit: float):
 
 
 # --- one task ---
-def descendants(pid: int) -> dict[int, str]:
-    """pid -> start time of every process under this one."""
-    table, todo, found = sc.processes(), [pid], {}
+def descendants(pid: int, known: dict[int, str] | None = None) -> dict[int, str]:
+    """pid -> start time of every process under this one, and under those known from an earlier look
+    that are still the same ones: a number can belong to another process by now."""
+    table, found = sc.processes(), {}
+    todo = [pid, *(p for p, start in (known or {}).items() if table.get(p, (0, ""))[1] == start)]
     while todo:
         parent = todo.pop()
         for p, (above, start) in table.items():
@@ -581,7 +624,7 @@ def descendants(pid: int) -> dict[int, str]:
 
 def ask_omp(server: Server, side: dict, folder: Path, prompt: str, level: str, limit: float) -> dict:
     """One prompt through the launcher, as omp-qwen4 -p. Gives the time and omp's own numbers."""
-    home, log = side["home"], side["home"] / "tmp" / "events.jsonl"
+    home, log = side["home"], server.run_dir / "events.jsonl"  # where the model cannot write
     cmd = [str(home / ".local/bin/omp-qwen4"), "-p", "--mode", "json", "--no-session"]
     cmd += ["--auto-approve", "--thinking", level, "--no-title", "--only-mcp", "none"]
     # Nothing of the folders above may change the request.
@@ -591,11 +634,14 @@ def ask_omp(server: Server, side: dict, folder: Path, prompt: str, level: str, l
     seen: dict[int, str] = {}
 
     def work() -> bool:
-        try:
-            job.wait(limit)
-            return False
-        except subprocess.TimeoutExpired:
-            return True
+        """Notes all processes under omp while it runs: one that leaves its group and loses its parent
+        cannot be found afterwards."""
+        while (left := t0 + limit - time.monotonic()) > 0:
+            seen.update(descendants(job.pid, seen))
+            with suppress(subprocess.TimeoutExpired):
+                job.wait(min(1, left))
+                return False
+        return job.poll() is None
 
     try:
         with sc.SIGNALS.hold(), open(log, "wb") as out:
@@ -610,7 +656,7 @@ def ask_omp(server: Server, side: dict, folder: Path, prompt: str, level: str, l
     finally:
         took = time.monotonic() - t0
         if job:
-            seen = descendants(job.pid)  # also those in a group of their own
+            seen.update(descendants(job.pid, seen))
             end_group(job)
             table = sc.processes()
             for pid, start in seen.items():
@@ -645,8 +691,7 @@ def requests_of(log: Path) -> list[dict]:
 def run_task(server: Server, side: dict, task: wt.Task, root: Path, limit: float) -> dict:
     """The agent works in an empty folder with the files of the task; the checks come after it.
     void: omp ended with an error, or the model was never asked. That says nothing about the setup."""
-    with tempfile.TemporaryDirectory(prefix="task-", dir=root / "tasks") as tmp:
-        folder = Path(tmp)
+    with task_folder(root) as folder:
         for name, text in task.files.items():
             (folder / name).write_text(text)
         res = ask_omp(server, side, folder, task.prompt, side["levels"][task.role], limit)
@@ -658,7 +703,7 @@ def run_task(server: Server, side: dict, task: wt.Task, root: Path, limit: float
         if not res["late"] and not void:
             box = Box(root / "tasks")
             checks = server.watch(lambda: wt.grade(task, folder, box), 600)
-            shutil.rmtree(box.root, ignore_errors=True)
+            remove(box.root)
     return {**res, "void": void, "right": sum(checks), "checks": task.checks, "pass": all(checks)}
 
 
@@ -696,8 +741,8 @@ def run_side(
         sc.REQUEST_LIMIT_S = max(1, min(300, left()))  # of the warm-up
         sc.warm_up(server, sc.new_row(side["label"]), {})
         # Not measured: afterwards omp's own long prompt is in the cache, as it is all day.
-        with tempfile.TemporaryDirectory(prefix="task-", dir=root / "tasks") as tmp:
-            first = ask_omp(server, side, Path(tmp), PRIME, side["levels"]["default"], max(1, min(limit, left())))
+        with task_folder(root) as folder:
+            first = ask_omp(server, side, folder, PRIME, side["levels"]["default"], max(1, min(limit, left())))
         if left() > 0 and (first["late"] or not first["requests"]):
             raise Halt("omp got no answer to its first prompt", "omp")
         at(None)
@@ -899,14 +944,15 @@ def read_blocks(texts: list[str]) -> list[dict]:
     return list(found.values())
 
 
-def verdict(pairs: int, days: int, net_lost: int, void: int, time_ok: bool, memory_ok: bool) -> str:
+def verdict(pairs: int, days: int, b_passed: int, net_lost: int, void: int, time_ok: bool, memory_ok: bool) -> str:
     """The rule. Accuracy comes first: being fast does not make up for lost tasks. Nobody knows how a
-    void pair would have ended, so b can win only if it would also win with all of them lost."""
+    void pair would have ended, so b can win only if it would also win with all of them lost. And
+    tasks that neither solves do not speak for b."""
     if pairs < MIN_PAIRS or days < MIN_DAYS:
         return "play_on"
     if net_lost >= SURE_NET_LOST:
         return "keep_a"
-    if net_lost + void > MAX_NET_LOST:
+    if net_lost + void > MAX_NET_LOST or b_passed < MIN_PASSED * pairs:
         return "play_on"
     return "make_b_the_default" if time_ok and memory_ok else "keep_a"
 
@@ -952,11 +998,11 @@ def summary(blocks: list[dict]) -> str:
             out.append(sc.line(kind=kind, pairs=len(rows), b_won=w, b_lost=l))
     word = "compare_only"
     if is_about_the_default(a, b):
-        word = verdict(len(tasks), days, net_lost, void, time_ok, memory_ok)
+        word = verdict(len(tasks), days, won + both, net_lost, void, time_ok, memory_ok)
         out.append(
             sc.line(
                 rule_pairs=yes(len(tasks) >= MIN_PAIRS), rule_days=yes(days >= MIN_DAYS),
-                rule_accuracy=yes(net_lost + void <= MAX_NET_LOST), rule_time=yes(time_ok), rule_memory=yes(memory_ok),
+                rule_accuracy=yes(net_lost + void <= MAX_NET_LOST and won + both >= MIN_PASSED * len(tasks)), rule_time=yes(time_ok), rule_memory=yes(memory_ok),
             )
         )  # fmt: skip
     return "\n".join([*out, sc.line(verdict=word), END])

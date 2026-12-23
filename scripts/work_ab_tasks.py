@@ -9,7 +9,9 @@ are in tests/work_ab_solutions.py.
 from __future__ import annotations
 
 import json
+import os
 import re
+import stat
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -37,11 +39,12 @@ RULES = (
 
 # --- helpers of the checks ---
 def text_of(path: Path) -> str:
-    """A file the agent wrote; empty when it is missing, a link, too big or not text."""
+    """A file the agent wrote; empty when it is missing, a link, a pipe, too big or not text."""
     try:
-        if path.is_symlink() or path.stat().st_size > MAX_ANSWER:
-            return ""
-        return path.read_text(encoding="utf-8")
+        f = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with open(f, encoding="utf-8", newline=None) as file:
+            st = os.fstat(f)
+            return file.read() if stat.S_ISREG(st.st_mode) and st.st_size <= MAX_ANSWER else ""
     except (OSError, ValueError):
         return ""
 

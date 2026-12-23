@@ -36,7 +36,9 @@ back() {
   fi
 }
 trap back EXIT
-trap : INT HUP # work-ab.py gets Ctrl-C or the closed window too, and ends by itself
+# work-ab.py gets Ctrl-C or the closed window too, and ends by itself. After a TERM to this script alone,
+# the server starts when the run is over.
+trap : INT HUP TERM
 
 "${stop}" >&2 || exit 1
 ab run "$@"

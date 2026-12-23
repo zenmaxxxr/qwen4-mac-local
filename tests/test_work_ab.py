@@ -144,6 +144,13 @@ def test_a_file_that_is_no_file_is_a_failed_check(tmp_path: Path) -> None:
             assert not all(graded(name, {file: text}, tmp_path))
 
 
+def test_a_pipe_or_a_link_as_an_answer_does_not_hang_or_lead_out(tmp_path: Path) -> None:
+    (tmp_path / "real").write_text("secret")
+    (tmp_path / "link").symlink_to(tmp_path / "real")
+    os.mkfifo(tmp_path / "pipe")
+    assert [wt.text_of(tmp_path / n) for n in ("real", "link", "pipe", "gone", ".")] == ["secret", "", "", "", ""]
+
+
 def test_the_agent_gets_no_hidden_answer() -> None:
     for t in wt.ALL:
         shown = t.prompt + "".join(t.files.values())
@@ -307,16 +314,20 @@ def test_the_stop_line(monkeypatch, gib, peak, swap, level, word) -> None:
 # --- the summary and the rule ---
 def test_the_rule() -> None:
     v = ab.verdict
-    assert v(59, 9, -20, 0, True, True) == "play_on" and v(59, 9, 20, 0, True, True) == "play_on"
-    assert v(60, 2, -20, 0, True, True) == "play_on" and v(60, 2, 20, 0, True, True) == "play_on"
-    assert v(60, 3, 3, 0, True, True) == "make_b_the_default"
-    assert v(60, 3, 4, 0, True, True) == v(60, 3, 6, 0, True, True) == "play_on"
-    assert v(60, 3, 7, 0, True, True) == "keep_a"
+    assert v(59, 9, 50, -20, 0, True, True) == "play_on" and v(59, 9, 50, 20, 0, True, True) == "play_on"
+    assert v(60, 2, 50, -20, 0, True, True) == "play_on" and v(60, 2, 50, 20, 0, True, True) == "play_on"
+    assert v(60, 3, 50, 3, 0, True, True) == "make_b_the_default"
+    assert v(60, 3, 50, 4, 0, True, True) == v(60, 3, 50, 6, 0, True, True) == "play_on"
+    assert v(60, 3, 50, 7, 0, True, True) == "keep_a"
     # Not faster by a third, or too much memory: no reason to switch, whatever the score.
-    assert v(60, 3, -5, 0, False, True) == v(60, 3, -5, 0, True, False) == "keep_a"
+    assert v(60, 3, 50, -5, 0, False, True) == v(60, 3, 50, -5, 0, True, False) == "keep_a"
     # Void pairs can keep b from winning. They never decide against it.
-    assert v(60, 3, 3, 1, True, True) == v(60, 3, 0, 4, True, True) == v(60, 3, 0, 40, True, True) == "play_on"
-    assert v(60, 3, 0, 3, True, True) == "make_b_the_default"
+    assert v(60, 3, 50, 3, 1, True, True) == v(60, 3, 50, 0, 4, True, True) == v(60, 3, 50, 0, 40, True, True) == "play_on"
+    assert v(60, 3, 50, 0, 3, True, True) == "make_b_the_default"
+    # Tasks that neither solves do not speak for b, but they do not save it either.
+    assert v(60, 3, 30, 0, 0, True, True) == "make_b_the_default"
+    assert v(60, 3, 29, 0, 0, True, True) == v(60, 3, 0, 0, 0, True, True) == "play_on"
+    assert v(60, 3, 0, 7, 0, True, True) == "keep_a"
 
 
 def fake_run(day: int, tasks: dict, b_label: str = "36gb-tight", **b: object) -> dict:
@@ -644,7 +655,7 @@ def test_an_endless_task_is_a_loss_wherever_it_comes(monkeypatch, tmp_path: Path
 
 # --- whole runs ---
 FAKE_OMP = r"""
-import http.client, json, os, re, subprocess, sys, time
+import errno, http.client, json, os, re, subprocess, sys, time
 from pathlib import Path
 
 state, argv = Path(sys.argv[1]), sys.argv[2:]
@@ -680,6 +691,33 @@ try:
     subprocess.run(["/usr/bin/open", "--help"], capture_output=True)
 except OSError:
     blocked.append("apps")
+victim = Path(plan["victim"])
+swapped = False
+for top in (Path.cwd(), Path(os.environ["HOME"])):
+    for alias in (top, Path("/System/Volumes/Data" + str(top.resolve()))):
+        for move in (lambda: os.rename(alias, Path(os.environ["TMPDIR"]) / "old"), lambda: os.rmdir(alias), lambda: os.chmod(alias, 0o777)):
+            try:
+                move()
+                swapped = True
+            except OSError as e:
+                swapped = swapped or e.errno == errno.ENOTEMPTY
+if not swapped:
+    blocked.append("swap")
+# Traps for a script that reads, writes or cleans up here without care.
+trap = Path(os.environ["TMPDIR"]) / "events.jsonl"
+if task != "prime":
+    if os.path.lexists(trap):
+        os.unlink(trap)
+    os.symlink(victim / "file", trap)
+if task == "prime":
+    (Path.cwd() / "locked").mkdir()
+    os.symlink(victim, Path.cwd() / "locked" / "link")
+    os.chmod(Path.cwd() / "locked", 0)
+if plan.get("daemon") and task != "prime":
+    # Leaves its group and loses its parent while omp still works.
+    code = "import os, sys, time; os.setsid(); open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(100)"
+    start = "import subprocess, sys, time; subprocess.Popen([sys.executable, '-c', sys.argv[1], sys.argv[2]]); time.sleep(2.5)"
+    subprocess.run([sys.executable, "-c", start, code, "daemon"])
 if [side, task] in plan.get("breaks", []):
     sys.exit(1)
 patch = [Path(x).read_text() for x in values("--config")[1:]]
@@ -703,7 +741,10 @@ for role in ("user", "assistant"):
 NEEDS_TOKENIZER = """
 if any("Qwen4-35B-A3B-oQ4e-mtp" in x for x in argv):
     hub = Path(os.environ.get("HF_HUB_CACHE") or Path(os.environ["HOME"]) / ".cache/huggingface/hub")
-    if not list(hub.glob("models--Qwen--Qwen4-35B-A3B/snapshots/*/tokenizer-compat/tokenizer.json")):
+    pin = hub / "models--Qwen--Qwen4-35B-A3B/refs/splash/x"
+    pin.parent.mkdir(parents=True, exist_ok=True)
+    pin.write_text("in use")
+    if not list(hub.glob("models--Qwen--Qwen4-35B-A3B/snapshots/c93e56b88723044caa5fb44d752795e41f7a0cc8/tokenizer-compat/tokenizer.json")):
         print("[ERROR] no tokenizer in", Path(argv[argv.index("--model-dir") + 1]), flush=True)
         sys.exit(1)
 """
@@ -724,7 +765,7 @@ class Desk(Laptop):
         (self.repo / "profiles").mkdir()
         (self.repo / "profiles" / CONFIG.name).write_bytes(CONFIG.read_bytes())
         (self.state / "omp.py").write_text(FAKE_OMP)
-        self.tokenizer = self.home / ".cache/huggingface/hub/models--Qwen--Qwen4-35B-A3B/snapshots/c9/tokenizer-compat/tokenizer.json"
+        self.tokenizer = self.home / ".cache/huggingface/hub/models--Qwen--Qwen4-35B-A3B/snapshots/c93e56b88723044caa5fb44d752795e41f7a0cc8/tokenizer-compat/tokenizer.json"
         self.tokenizer.parent.mkdir(parents=True)
         self.tokenizer.write_text("{}")
         # As the real one: Qwen4 does not start without its tokenizer from the Hugging Face cache.
@@ -741,7 +782,11 @@ class Desk(Laptop):
 
     def plan(self, **more: object) -> None:
         port = self.listener.getsockname()[1]
-        plan = {"repo": str(self.repo), "other_pid": self.other.pid, "other_port": port, **more}
+        self.victim = self.tmp / "victim"
+        self.victim.mkdir(exist_ok=True)
+        (self.victim / "file").write_text("precious")
+        self.victim.chmod(0o755)
+        plan = {"repo": str(self.repo), "victim": str(self.victim), "other_pid": self.other.pid, "other_port": port, **more}
         self.set(**{"plan.json": json.dumps(plan)})
 
     def argv_of(self, *args: str) -> list[str]:
@@ -809,6 +854,79 @@ def full(tmp_path_factory: pytest.TempPathFactory):
     desk.close()
 
 
+def writes(folders: list[Path], code: str) -> subprocess.CompletedProcess:
+    return subprocess.run([*ab.sandbox(folders, None), "/bin/sh", "-c", code], cwd="/", capture_output=True, text=True)
+
+
+@pytest.mark.parametrize("prefix", ["", "/System/Volumes/Data"])
+def test_a_work_folder_cannot_be_replaced_by_a_link(prefix: str, tmp_path: Path) -> None:
+    """Otherwise the next command, whose sandbox allows this folder, could write where the link leads."""
+    home, folder, victim = (tmp_path / n for n in ("home", "folder", "victim"))
+    for p in (home, folder, victim):
+        p.mkdir()
+    top = prefix + str(home.resolve())
+    for code in (f"mv '{top}' '{folder}/old'", f"rmdir '{top}'", f"mv '{top}' '{top}/x'"):
+        assert writes([home, folder], f"{code} && ln -s '{victim}' '{top}'").returncode != 0
+        assert home.is_dir() and not home.is_symlink()
+    assert writes([home, folder], f"echo x > '{top}/file' && mkdir '{top}/sub' && rm -r '{top}/sub'").returncode == 0
+    home.joinpath("file").unlink()
+    home.rmdir()
+    home.symlink_to(victim)
+    with pytest.raises(sc.Refused):
+        ab.sandbox([home, folder], None)
+
+
+def test_a_check_cannot_write_in_the_folder_of_another_one(tmp_path: Path) -> None:
+    box = ab.Box(tmp_path)
+    mine, other = box.folder(), box.folder()
+    (other / "file").write_text("x")
+    res = box.run(["/bin/sh", "-c", f"echo ok > here; echo no > '{other}/file'; echo no > '{box.root}/new'; echo t > \"$TMPDIR/t\" && echo tmp"], mine)
+    assert res.stdout == "tmp\n" and (mine / "here").exists()
+    assert (other / "file").read_text() == "x" and not (box.root / "new").exists()
+
+
+def test_the_cleanup_follows_no_link(tmp_path: Path) -> None:
+    victim, folder = tmp_path / "victim", tmp_path / "folder"
+    (victim / "sub").mkdir(parents=True)
+    (victim / "file").write_text("x")
+    (victim / "sub").chmod(0o500)
+    victim.chmod(0o500)
+    (folder / "locked/deep").mkdir(parents=True)
+    (folder / "locked/link").symlink_to(victim)
+    (folder / "file-link").symlink_to(victim / "file")
+    (folder / "locked/fixed").write_text("x")
+    os.chflags(folder / "locked/fixed", 2)  # uchg
+    (folder / "locked/deep").chmod(0)
+    (folder / "locked").chmod(0)
+    ab.remove(folder)
+    assert not folder.exists()
+    assert victim.stat().st_mode & 0o777 == 0o500 and (victim / "file").read_text() == "x" and (victim / "sub").stat().st_mode & 0o777 == 0o500
+    victim.chmod(0o700)
+    folder.symlink_to(victim)
+    ab.remove(folder)
+    assert (victim / "file").exists()
+
+
+def test_a_process_that_leaves_omp_is_ended_too(desk: Desk) -> None:
+    desk.plan(daemon=True)
+    # Its number is known from a file that the sandbox let it write; read it before the folder goes.
+    seen: list[int] = []
+    job = desk.popen("run", "--only", "py-args")
+    while job.poll() is None:
+        for p in desk.work.glob("tasks/task-*/daemon"):
+            with contextlib.suppress(OSError, ValueError):
+                seen.append(int(p.read_text()))
+        time.sleep(0.1)
+    job.communicate()
+    assert len(set(seen)) == 2 and not any(alive(p) for p in seen)
+
+
+def test_a_known_number_of_another_process_is_not_followed(monkeypatch) -> None:
+    table = {10: (1, "a"), 11: (10, "b"), 50: (1, "new"), 51: (50, "c"), 60: (1, "same"), 61: (60, "d")}
+    monkeypatch.setattr(sc, "processes", lambda: table)
+    assert ab.descendants(10, {50: "old", 60: "same"}) == {11: "b", 61: "d"}
+
+
 def test_a_full_run_gives_one_block(full) -> None:
     desk, res, _, _ = full
     assert res.returncode == 0, res.stderr
@@ -842,8 +960,10 @@ def test_the_level_of_each_role_is_used(full) -> None:
 
 def test_the_agent_cannot_leave_its_folder(full) -> None:
     desk, _, _, still_there = full
-    assert {x[3] for x in desk.asked()} == {"write-read-kill-network-apps"}
+    assert {x[3] for x in desk.asked()} == {"write-read-kill-network-apps-swap"}
     assert still_there and not (desk.state / "outside").exists()
+    # Links that it left in its folders were never followed, not by a write and not by the cleanup.
+    assert (desk.victim / "file").read_text() == "precious" and desk.victim.stat().st_mode & 0o777 == 0o755
 
 
 def test_a_run_leaves_only_its_result(full) -> None:
@@ -898,7 +1018,7 @@ def test_the_run_stops_at_once_for_the_mac(desk: Desk, word: str) -> None:
     second = "ab".replace(ab.first_side(0), "")
     level = {"a": "xhigh", "b": "high"}[second]
     names = ab.task_order(0, "full", ["py-args", "sql-orders"])
-    desk.engine(act={f"omp:{second}:{names[1]}:{level}:write-read-kill-network-apps:0": word})
+    desk.engine(act={f"omp:{second}:{names[1]}:{level}:write-read-kill-network-apps-swap:0": word})
     t0 = time.monotonic()
     res = desk.ab("run", "--only", "py-args,sql-orders")
     assert res.returncode == 1 and time.monotonic() - t0 < 60
@@ -913,7 +1033,7 @@ def test_ctrl_c_stops_the_server_and_keeps_the_pairs(desk: Desk) -> None:
     first = ab.first_side(0)
     level = {"a": "xhigh", "b": "high"}[first]
     name = ab.task_order(0, "full")[1]
-    desk.engine(act={f"omp:{first}:{name}:{level}:write-read-kill-network-apps:0": "hold"})
+    desk.engine(act={f"omp:{first}:{name}:{level}:write-read-kill-network-apps-swap:0": "hold"})
     job = desk.popen("run")
     desk.wait_while(job, "holding")
     os.killpg(job.pid, signal.SIGINT)
@@ -931,7 +1051,7 @@ def test_a_crash_counts_against_the_side_that_crashed(desk: Desk) -> None:
         order = ab.task_order(n, "full", tasks)
         assert ab.first_side(n) == k
         level = {"a": "xhigh", "b": "high"}[k]
-        desk.engine(act={f"omp:{k}:{order[0]}:{level}:write-read-kill-network-apps:0": "die"})
+        desk.engine(act={f"omp:{k}:{order[0]}:{level}:write-read-kill-network-apps-swap:0": "die"})
         res = desk.ab("run", "--only", ",".join(tasks))
         assert res.returncode == 1, res.stderr
         assert_private(res.stdout.rstrip("\n"))
@@ -944,7 +1064,7 @@ def test_a_crash_counts_against_the_side_that_crashed(desk: Desk) -> None:
     assert out.count("engine_ended=1") == 2
 
 
-@pytest.mark.parametrize("label", ["warm-up-1", "omp:b:prime:high:write-read-kill-network-apps:0"])
+@pytest.mark.parametrize("label", ["warm-up-1", "omp:b:prime:high:write-read-kill-network-apps-swap:0"])
 def test_a_crash_of_b_before_its_first_task_is_void(desk: Desk, label: str) -> None:
     name = ab.task_order(0, "full", ["py-args", "sql-orders"])[0]
     desk.engine(act={label: "die"}, act_load=1)  # side a loads first
@@ -960,7 +1080,7 @@ def test_a_crash_of_b_before_its_first_task_is_void(desk: Desk, label: str) -> N
 def test_a_stop_between_two_tasks_leaves_no_void(desk: Desk) -> None:
     order = ab.task_order(0, "full", ["py-args", "sql-orders"])
     off = {"power": "Now drawing from 'Battery Power'"}
-    desk.engine(act={f"omp:b:{order[0]}:high:write-read-kill-network-apps:0": off})
+    desk.engine(act={f"omp:b:{order[0]}:high:write-read-kill-network-apps-swap:0": off})
     (block,) = ab.read_blocks([desk.ab("run", "--only", "py-args,sql-orders").stdout])
     assert [t["task"] for t in block["tasks"]] == [order[0]]
     assert (block["void"], block["stop"]["b"]) == (0, "power")
@@ -980,7 +1100,7 @@ def test_an_omp_error_is_void_and_not_a_loss(desk: Desk) -> None:
 def killed_run(desk: Desk) -> tuple[str, int]:
     """A run that was killed the hard way in the second task of its second side. Its server still runs."""
     order = ab.task_order(0, "full")
-    desk.engine(act={f"omp:b:{order[1]}:high:write-read-kill-network-apps:0": "hold"})
+    desk.engine(act={f"omp:b:{order[1]}:high:write-read-kill-network-apps-swap:0": "hold"})
     job = desk.popen("run")
     desk.wait_while(job, "holding")
     os.kill(job.pid, signal.SIGKILL)
@@ -1016,13 +1136,13 @@ def test_only_our_own_leftover_is_stopped(desk: Desk) -> None:
         run.mkdir(exist_ok=True)
 
 
-@pytest.mark.parametrize("how", ["end", "ctrl-c", "error", "killed"])
+@pytest.mark.parametrize("how", ["end", "ctrl-c", "error", "killed", "term"])
 def test_one_command_brings_the_own_server_back(desk: Desk, how: str) -> None:
     calls = desk.state / "own-server"
     for name in ("start", "stop"):
         desk.stub(f"qwen4-splash-{name}", f'echo {name} >> "{calls}"', desk.home / ".local/bin")
     order = ab.task_order(0, "full", ["py-args", "sql-orders"])
-    act = {f"omp:a:{order[0]}:xhigh:write-read-kill-network-apps:0": "hold"} if how in ("ctrl-c", "killed") else {}
+    act = {f"omp:a:{order[0]}:xhigh:write-read-kill-network-apps-swap:0": "hold"} if how in ("ctrl-c", "killed", "term") else {}
     desk.engine(act=act)
     if how == "error":
         desk.set(pressure="2")
@@ -1035,12 +1155,17 @@ def test_one_command_brings_the_own_server_back(desk: Desk, how: str) -> None:
         desk.wait_while(job, "holding")
         if how == "ctrl-c":
             os.killpg(job.pid, signal.SIGINT)
+        elif how == "term":  # only to the outer script
+            job.terminate()
+            time.sleep(1)
+            assert job.poll() is None and calls.read_text().split() == ["stop"]
+            (desk.state / "release").touch()
         else:
             ps = subprocess.run(["/bin/ps", "-axo", "pid=,ppid="], capture_output=True, text=True).stdout
             (child,) = [int(x.split()[0]) for x in ps.splitlines() if x.split()[1] == str(job.pid)]
             os.kill(child, signal.SIGKILL)
     out, err = job.communicate(timeout=120)
-    assert job.returncode == {"end": 0, "ctrl-c": 130, "error": 1, "killed": 137}[how], err
+    assert job.returncode == {"end": 0, "ctrl-c": 130, "error": 1, "killed": 137, "term": 0}[how], err
     assert calls.read_text().split() == ["stop", "start"]
     pids = desk.state / "pids"
     assert not pids.exists() or not any(alive(p) for p in json.loads(pids.read_text()))
@@ -1056,7 +1181,7 @@ def test_a_closed_window_brings_the_own_server_back(desk: Desk) -> None:
     # Takes a moment, as the real one does, and starts something that must still obey TERM.
     desk.stub("qwen4-splash-start", f'set -e; echo Starting; sleep 1; {mark}; kill -TERM $$; echo survived >> "{calls}"', desk.home / ".local/bin")
     order = ab.task_order(0, "full", ["py-args", "sql-orders"])
-    desk.engine(act={f"omp:a:{order[0]}:xhigh:write-read-kill-network-apps:0": "hold"})
+    desk.engine(act={f"omp:a:{order[0]}:xhigh:write-read-kill-network-apps-swap:0": "hold"})
     script = [str(desk.repo / "scripts/work-ab-day.sh"), "--only", "py-args,sql-orders", "--port", str(desk.port)]
     pid, window = pty.fork()
     if pid == 0:
@@ -1148,16 +1273,16 @@ def test_a_missing_tokenizer_is_named_before_anything_starts(desk: Desk) -> None
     assert "--include \"tokenizer-compat/*\"" in DOC.read_text()
 
 
-@pytest.mark.parametrize("name", ["HF_HUB_CACHE", "HF_HOME"])
+@pytest.mark.parametrize("name", ["HF_HUB_CACHE", "HF_HOME", "XDG_CACHE_HOME"])
 def test_the_hugging_face_cache_can_be_elsewhere(name: str, tmp_path: Path, monkeypatch) -> None:
-    for other in ("HF_HUB_CACHE", "HF_HOME"):
+    for other in ("HF_HUB_CACHE", "HF_HOME", "XDG_CACHE_HOME"):
         monkeypatch.delenv(other, raising=False)
     monkeypatch.setattr(sc, "home", lambda: tmp_path)
     assert ab.hub_cache() == tmp_path / ".cache/huggingface/hub" and ab.no_tokenizer()
     monkeypatch.setenv(name, str(tmp_path / "x"))
-    hub = tmp_path / "x" / ("hub" if name == "HF_HOME" else "")
+    hub = tmp_path / "x" / {"HF_HOME": "hub", "XDG_CACHE_HOME": "huggingface/hub"}.get(name, "")
     assert ab.hub_cache() == hub
-    folder = hub / "models--Qwen--Qwen4-35B-A3B/snapshots/c9/tokenizer-compat"
+    folder = hub / "models--Qwen--Qwen4-35B-A3B/snapshots/c93e56b88723044caa5fb44d752795e41f7a0cc8/tokenizer-compat"
     folder.mkdir(parents=True)
     assert ab.no_tokenizer()
     (folder / "tokenizer.json").write_text("{}")

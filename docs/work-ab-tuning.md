@@ -74,7 +74,7 @@ uvx --from huggingface-hub==2.6.0 hf download Qwen/Qwen4-35B-A3B --revision c93e
 | Failures | When the model server ends by itself, the task it was at is not solved. When omp ends with an error, the task is tried once more; then the pair is `void`: it counts for nobody, and it can keep b from winning. `void` are also a task that b did not solve and a had no time for, and the task that b was at when the run stopped, or its first one if b never got that far. The summary shows all of these |
 | Stop line | It looks every second. Over 20.5 GiB of engine memory, 50 MB more swap, or memory pressure that is not normal ends the whole run at once |
 | Your setup | `work-ab.py` does not touch it; `work-ab-day.sh` only stops and starts your server. The test has its own port, its own work folder (deleted afterwards) and its own result files. It stops only a server that it started, and does not start beside another one |
-| omp in the test | Runs in the sandbox of macOS. It can write only in its task folder and its own settings folder, and reach only this model server. It cannot read this repo, end other programs, or open apps with `open`, `osascript` or `launchctl` |
+| omp in the test | Runs in the sandbox of macOS. It can write only inside its task folder and its own settings folder, and cannot replace these folders. It can reach only this model server. It cannot read this repo, end other programs, or open apps with `open`, `osascript` or `launchctl` |
 | What the sandbox does not stop | It allows what it does not forbid. omp and the model can read the other files that you can read, in your home folder too. What they read can go only to the local model server. Asking macOS for something in a way not named here is not ruled out |
 | The block | Numbers and fixed words. No path, no name, no time of day, no text of a prompt or a model |
 
@@ -82,17 +82,18 @@ It tests short single tasks. It says nothing about long sessions or big changes 
 
 ## The rule for the daily default
 
-Accuracy comes first. Being faster never makes up for lost tasks. The rule is only for side a as it is without `--baseline`, against another model. Every other comparison ends with `compare_only`: read its numbers.
+Accuracy comes first. Being faster never makes up for lost tasks. The rule is only for side a as it is without `--baseline`, against another model. Every other comparison ends with `compare_only`: read its numbers. The first line that fits counts.
 
 | Pairs | Tasks b lost minus tasks b won | Time and memory | Verdict |
 |---|---|---|---|
 | under 60, or from fewer than 3 days | any | any | `play_on`: no verdict yet |
+| 60 or more | 7 or more | any | `keep_a` |
+| 60 or more | 6 or less, but b solved fewer than half of its tasks | any | `play_on` |
+| 60 or more | 4 to 6 | any | `play_on` |
 | 60 or more | 3 or less | b's median time is at most two thirds of a's, and its memory stayed within 20.5 GiB without more swap | `make_b_the_default` |
 | 60 or more | 3 or less | one of these is not so | `keep_a` |
-| 60 or more | 4 to 6 | any | `play_on` |
-| 60 or more | 7 or more | any | `keep_a` |
 
-A `void` pair is not one of the 60. For the lines with 3 or less, each one counts as if b had lost it; more than 3 that way means `play_on`. It never counts towards `keep_a`.
+A `void` pair is not one of the 60. For the lines with 3 or less, each one counts as if b had lost it; when that makes more than 3, the verdict is `play_on`. It never counts towards `keep_a`.
 
 60 pairs are 4 full runs or more: a slow task leaves less time for others. Do not stop early because a day looks good: with few pairs, luck decides. The summary also shows wins and losses for each kind of task. Read them before you switch: losses that are all in SQL or Terraform matter more than the sum says.
 
