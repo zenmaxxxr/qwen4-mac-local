@@ -1,0 +1,14 @@
+{
+  "variants": {
+    "glimmer-disk-12g": {"base": "glimmer", "splash": {"--max-cache-disk": "12G"}},
+    "glimmer-budget-12k": {"base": "glimmer", "splash": {"--thinking-token-budget": "12288"}},
+    "glimmer-kv-int8": {"base": "glimmer", "splash": {"--kv-format": "int8"}},
+    "glimmer-verify-all": {"base": "glimmer", "splash": {"--verify-rows": "all"}},
+    "tight-low": {"base": "36gb-tight", "roles": {"default": "low"}},
+    "tight-xhigh": {"base": "36gb-tight", "roles": {"default": "xhigh"}},
+    "tight-budget-8k": {"base": "36gb-tight", "splash": {"--thinking-token-budget": "8192"}},
+    "tight-budget-12k": {"base": "36gb-tight", "splash": {"--thinking-token-budget": "12288"}},
+    "tight-sparse-kv": {"base": "36gb-tight", "splash": {"--sparse-kv-memory": "1200M"}},
+    "tight-spacing-4k": {"base": "36gb-tight", "splash": {"--cache-history-spacing": "4K"}}
+  }
+}
