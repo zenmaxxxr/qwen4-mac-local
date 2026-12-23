@@ -1,6 +1,6 @@
 #!/bin/bash
 # One comparison with one command: stops your own model server, runs work-ab.py, and starts your server
-# again. Also after Ctrl-C, an error, or when work-ab.py was killed. Options go to `work-ab.py run`.
+# again. Also after Ctrl-C, a closed window, an error, or when work-ab.py was killed. Options go to `work-ab.py run`.
 set -u
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 start="${HOME}/.local/bin/qwen4-splash-start"
@@ -23,6 +23,11 @@ fi
 
 # First the test server of a killed run has to go: two servers do not fit in memory.
 back() {
+  # The window may be closed: go on without it. Only HUP is ignored outright, because a server that is
+  # started here would inherit that, and it has to obey TERM.
+  trap '' HUP
+  trap : INT TERM
+  echo "The run is over." >&2 2>/dev/null || exec >/dev/null 2>&1
   if ab recover; then
     echo "Starting your own model server again." >&2
     "${start}" >&2 || echo "It did not start. Try: qwen4-splash-start" >&2
@@ -31,7 +36,7 @@ back() {
   fi
 }
 trap back EXIT
-trap : INT # work-ab.py gets Ctrl-C too, and ends by itself
+trap : INT HUP # work-ab.py gets Ctrl-C or the closed window too, and ends by itself
 
 "${stop}" >&2 || exit 1
 ab run "$@"

@@ -8,10 +8,13 @@ from __future__ import annotations
 import ast
 import contextlib
 import datetime
+import fcntl
 import importlib.util
 import json
 import os
+import pty
 import re
+import select
 import signal
 import socket
 import subprocess
@@ -415,6 +418,28 @@ def test_a_task_without_a_partner_is_void_only_when_b_did_not_solve_it() -> None
         run["sides"][gone]["done"] = kept
 
 
+def test_runs_in_which_b_never_got_to_work_keep_it_from_winning() -> None:
+    def dead(stop: str, at: str | None, side: str = "b") -> list[str]:
+        out = []
+        for i in range(4):
+            run = fake_run(800_010 + i, {"py-args": (1, 1, 90, 30)})
+            run["sides"][side].update(stop=stop, at=at, done={})
+            out.append(ab.block(run))
+            assert_private(out[-1])
+        return [*days(), *out]
+
+    for stop in ("engine", "omp", "killed", "interrupted", "time"):
+        assert last_word(dead(stop, "py-args")) == "verdict=play_on", stop
+        # What happens to a says nothing against b.
+        assert last_word(dead(stop, "py-args", "a")) == "verdict=make_b_the_default", stop
+    assert last_word(dead("power", None)) == "verdict=make_b_the_default"  # between two tasks
+
+
+def test_a_run_that_goes_well_leaves_no_void(full) -> None:
+    (block,) = ab.read_blocks([full[1].stdout])
+    assert block["void"] == 0 and block["stop"] == {"a": "none", "b": "none"}
+
+
 def test_the_summary_shows_every_kind_of_stop() -> None:
     text = ab.summary(ab.read_blocks(days(stop="engine")))
     assert "side=a too_slow=0 engine_ended=0 memory_stops=0 other_stops=0" in text
@@ -740,6 +765,12 @@ class Desk(Laptop):
         self.listener.close()
         self.other.kill()
         self.other.wait()
+        # What a failed test left: only a process that still has the folder of this test in its command.
+        pids = json.loads((self.state / "pids").read_text()) if (self.state / "pids").exists() else []
+        for pid in pids:
+            command = subprocess.run(["/bin/ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True).stdout
+            if str(self.state) in command:
+                os.kill(pid, signal.SIGKILL)
 
 
 @pytest.fixture
@@ -896,6 +927,28 @@ def test_a_crash_counts_against_the_side_that_crashed(desk: Desk) -> None:
     assert out.count("engine_ended=1") == 2
 
 
+@pytest.mark.parametrize("label", ["warm-up-1", "omp:b:prime:high:write-read-kill-network-apps:0"])
+def test_a_crash_of_b_before_its_first_task_is_void(desk: Desk, label: str) -> None:
+    name = ab.task_order(0, "full", ["py-args", "sql-orders"])[0]
+    desk.engine(act={label: "die"}, act_load=1)  # side a loads first
+    res = desk.ab("run", "--only", "py-args,sql-orders")
+    assert_private(res.stdout.rstrip("\n"))
+    assert res.returncode == 1 and "It did not get to its first task" in res.stderr
+    assert "not solved" not in res.stderr
+    (block,) = ab.read_blocks([res.stdout])
+    assert (block["tasks"], block["void"], block["stop"]["b"]) == ([], 1, "engine")
+    assert f"task={name} a=1," in res.stdout
+
+
+def test_a_stop_between_two_tasks_leaves_no_void(desk: Desk) -> None:
+    order = ab.task_order(0, "full", ["py-args", "sql-orders"])
+    off = {"power": "Now drawing from 'Battery Power'"}
+    desk.engine(act={f"omp:b:{order[0]}:high:write-read-kill-network-apps:0": off})
+    (block,) = ab.read_blocks([desk.ab("run", "--only", "py-args,sql-orders").stdout])
+    assert [t["task"] for t in block["tasks"]] == [order[0]]
+    assert (block["void"], block["stop"]["b"]) == (0, "power")
+
+
 def test_an_omp_error_is_void_and_not_a_loss(desk: Desk) -> None:
     desk.plan(breaks=[["a", "py-args"]])
     res = desk.ab("run", "--only", "py-args,sql-orders")
@@ -927,6 +980,7 @@ def test_after_a_hard_kill_the_next_run_goes_on(desk: Desk) -> None:
     assert_private(file.read_text().rstrip("\n"))
     (block,) = ab.read_blocks([file.read_text()])
     assert [t["task"] for t in block["tasks"]] == [name] and block["stop"]["b"] == "killed"
+    assert block["void"] == 1  # the task it was at
     saved = file.read_bytes()
     res = desk.ab("run", "--only", "py-args")
     assert res.returncode == 0, res.stderr
@@ -976,6 +1030,50 @@ def test_one_command_brings_the_own_server_back(desk: Desk, how: str) -> None:
     assert "Starting your own model server again" in err
     if how == "end":
         assert_private(out.rstrip("\n"))
+
+
+def test_a_closed_window_brings_the_own_server_back(desk: Desk) -> None:
+    calls = desk.state / "own-server"
+    mark = f'echo $(basename "$0") $(trap) >> "{calls}"'
+    desk.stub("qwen4-splash-stop", mark, desk.home / ".local/bin")
+    # Takes a moment, as the real one does, and starts something that must still obey TERM.
+    desk.stub("qwen4-splash-start", f'set -e; echo Starting; sleep 1; {mark}; kill -TERM $$; echo survived >> "{calls}"', desk.home / ".local/bin")
+    order = ab.task_order(0, "full", ["py-args", "sql-orders"])
+    desk.engine(act={f"omp:a:{order[0]}:xhigh:write-read-kill-network-apps:0": "hold"})
+    script = [str(desk.repo / "scripts/work-ab-day.sh"), "--only", "py-args,sql-orders", "--port", str(desk.port)]
+    pid, window = pty.fork()
+    if pid == 0:
+        os.execve("/bin/bash", ["/bin/bash", *script], desk.env())
+    end = time.monotonic() + 60
+    while not (desk.state / "holding").exists():
+        assert time.monotonic() < end
+        if select.select([window], [], [], 0.05)[0]:
+            os.read(window, 4096)
+    os.close(window)
+    while os.waitpid(pid, os.WNOHANG)[0] == 0:
+        assert time.monotonic() < end + 60
+        with contextlib.suppress(OSError):  # a shell sends it once more to its jobs
+            os.killpg(pid, signal.SIGHUP)
+        time.sleep(0.3)
+    assert [x.split()[0] for x in calls.read_text().splitlines()] == ["qwen4-splash-stop", "qwen4-splash-start"]
+    assert not any(alive(p) for p in json.loads((desk.state / "pids").read_text()))
+
+
+def test_recover_waits_and_is_not_ended_by_a_closed_window(desk: Desk) -> None:
+    desk.work.mkdir(parents=True)
+    old = signal.signal(signal.SIGHUP, signal.SIG_IGN)  # as work-ab-day.sh starts it
+    try:
+        with open(desk.work / "lock", "a") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)  # another run is just ending
+            job = desk.popen("recover")
+            for _ in range(10):
+                time.sleep(0.2)
+                job.send_signal(signal.SIGHUP)
+            assert job.poll() is None
+        assert job.wait(timeout=30) == 0
+    finally:
+        signal.signal(signal.SIGHUP, old)
+        job.communicate()
 
 
 def test_without_the_one_command_the_start_is_named(full) -> None:

@@ -18,7 +18,7 @@
 
 You need Splash 1.9.1, omp, the model files of both setups, 21 GiB of free memory and mains power. Nothing is downloaded.
 
-One command does a whole run. It stops your own model server, compares, and starts your server again, also after Ctrl-C or an error:
+One command does a whole run. It stops your own model server, compares, and starts your server again, also after Ctrl-C, an error or a closed terminal window:
 
 ```bash
 bash ~/qwen4-mac-local/scripts/work-ab-day.sh
@@ -65,7 +65,7 @@ HOME=~/.cache/qwen4-get bash ~/qwen4-mac-local/scripts/setup-qwen4-local.sh --pr
 | Checks | Hidden, and outside the folder omp works in. Code is run, tests must find planted bugs, answers are compared. A task counts only when every check passes |
 | Fair pairs | The same tasks for both. Which setup goes first changes with every run, and so does the first task |
 | Time | The run ends by itself within 60 minutes. A task over 10 minutes is not solved (5 in a run under 40 minutes). A task starts only when it can have all of that time, so no slow task is dropped |
-| Failures | When the model server ends by itself, the task it was at is not solved. When omp ends with an error, the task is tried once more; then the pair is `void`: it counts for nobody, and it can keep b from winning. A task that b did not solve and a had no time for is `void` too. The summary shows all of these |
+| Failures | When the model server ends by itself, the task it was at is not solved. When omp ends with an error, the task is tried once more; then the pair is `void`: it counts for nobody, and it can keep b from winning. `void` are also a task that b did not solve and a had no time for, and the task that b was at when the run stopped, or its first one if b never got that far. The summary shows all of these |
 | Stop line | It looks every second. Over 20.5 GiB of engine memory, 50 MB more swap, or memory pressure that is not normal ends the whole run at once |
 | Your setup | `work-ab.py` does not touch it; `work-ab-day.sh` only stops and starts your server. The test has its own port, its own work folder (deleted afterwards) and its own result files. It stops only a server that it started, and does not start beside another one |
 | omp in the test | Runs in the sandbox of macOS. It can write only in its task folder and its own settings folder, and reach only this model server. It cannot read this repo, end other programs, or open apps with `open`, `osascript` or `launchctl` |

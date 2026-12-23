@@ -644,7 +644,9 @@ def run_side(
 ) -> None:
     """As many of these tasks as fit before `end`; a task that starts can always have its full time.
     ratio: this side goes first, and the other one needs about this many times as long for a task.
-    keep() is called after each task, so that a hard kill loses no finished pair."""
+    keep() is called whenever something starts or ends, so that a hard kill loses no finished pair and
+    hides nothing. side["at"] is the task that is not decided if this side stops now; until it is ready
+    for work, that is its first one."""
     limit = args.task_limit
 
     def left() -> float:
@@ -656,6 +658,11 @@ def run_side(
             return 0
         return START_S + sum(min(limit, d["wall"] * ratio) for d in side["done"].values()) + limit
 
+    def at(name: str | None) -> None:
+        side["at"] = name
+        keep()
+
+    at(names[0])
     with loaded(side, args, root, left()) as server:
         sc.REQUEST_LIMIT_S = max(1, min(300, left()))  # of the warm-up
         sc.warm_up(server, sc.new_row(side["label"]), {})
@@ -664,12 +671,14 @@ def run_side(
             first = ask_omp(server, side, Path(tmp), PRIME, side["levels"]["default"], max(1, min(limit, left())))
         if left() > 0 and (first["late"] or not first["requests"]):
             raise Halt("omp got no answer to its first prompt", "omp")
+        at(None)
         for i, name in enumerate(names, 1):
             if left() - reserve() < limit:
                 return
             if not args.skip_power_check and not sc.on_power():
                 raise Halt("not on mains power any more", "power")
             task = wt.TASKS[name]
+            at(name)
             try:
                 res = run_task(server, side, task, root, limit)
                 if res["void"] and left() - reserve() >= limit:
@@ -677,11 +686,12 @@ def run_side(
                     res = run_task(server, side, task, root, limit)
             except sc.Ended:
                 side["done"][name] = lost(task, limit)
+                at(None)
                 raise
             side["done"][name] = res
+            at(None)
             word = "omp failed" if res["void"] else "right" if res["pass"] else "too slow" if res["late"] else "not right"
             sc.say(f"{side['label']}: {i} of {len(names)}, {name}, {res['wall']:.0f} s, {word}")
-            keep()
 
 
 def run_pairs(run: dict, args: argparse.Namespace, root: Path, t0: float, keep=lambda k: None) -> None:
@@ -698,7 +708,8 @@ def run_pairs(run: dict, args: argparse.Namespace, root: Path, t0: float, keep=l
             run_side(side, names, args, root, end, ratio, lambda k=k: keep(k))
         except sc.Ended as e:  # it counts against this setup; the other one still does the same tasks
             side["stop"] = "engine"
-            sc.say(f"{side['label']}: {e}. The task it was at counts as not solved.")
+            what = "It did not get to its first task" if side.get("at") else "The task it was at counts as not solved"
+            sc.say(f"{side['label']}: {e}. {what}.")
         except sc.Stopped as e:
             over = e.word == "other" and time.monotonic() >= end
             side["stop"] = "time" if over else "engine" if e.word == "other" else e.word
@@ -742,12 +753,14 @@ def pairs_of(run: dict) -> list[str]:
     return [n for n in run["tasks"] if n in a and n in b and not a[n]["void"] and not b[n]["void"]]
 
 
-def voids_of(run: dict) -> list[str]:
+def voids_of(run: dict, running: str = "") -> list[str]:
     """Tasks that could have been a loss for b, but nobody knows: omp failed, or b did not solve it and
-    then there was no time for a."""
+    then there was no time for a, or b stopped in it or on the way to its first one."""
     a, b = (run["sides"][k]["done"] for k in "ab")
-    no_partner = [n for n in b if n not in a and not b[n]["pass"]]
-    return [n for n in run["tasks"] if n in no_partner or any(d.get(n, {}).get("void") for d in (a, b))]
+    unknown = [n for n in b if n not in a and not b[n]["pass"]]
+    if run["sides"]["b"]["stop"] != "none" or running == "b":
+        unknown.append(run["sides"]["b"].get("at"))
+    return [n for n in run["tasks"] if n in unknown or any(d.get(n, {}).get("void") for d in (a, b))]
 
 
 def cell(d: dict | None) -> str:
@@ -763,7 +776,7 @@ def block(run: dict, running: str = "") -> str:
     """Numbers and fixed words only: no path, no name of a person or a Mac, no time of day, no text of
     a model. summarize reads it back, so a change of its form needs a new version number.
     running: the side that is still at work; if the script is killed now, this block is what stays."""
-    f, pairs, voids = run["facts"], pairs_of(run), voids_of(run)
+    f, pairs, voids = run["facts"], pairs_of(run), voids_of(run, running)
     out = [
         BEGIN,
         sc.line(
@@ -1061,7 +1074,7 @@ def compare(args: argparse.Namespace) -> int:
 
         def keep(k: str) -> None:
             run["minutes"] = (time.monotonic() - t0) / 60
-            if pairs_of(run) or voids_of(run):
+            if run.get("file") or pairs_of(run) or voids_of(run, k):
                 save(run, block(run, running=k))
 
         try:
@@ -1131,7 +1144,8 @@ def options() -> argparse.Namespace:
 
 def main() -> int:
     args = options()
-    sc.SIGNALS.install()
+    if args.action != "recover":  # which has to get through when the window is closed
+        sc.SIGNALS.install()
     try:
         if args.action == "recover":
             return recover_now()
@@ -1139,7 +1153,7 @@ def main() -> int:
     except (sc.Refused, sc.Stopped) as e:
         sc.say(f"STOP: {e}")
         return 1
-    except sc.Interrupted:
+    except (sc.Interrupted, KeyboardInterrupt):
         sc.say("Interrupted.")
         return 130
     except Exception as e:  # noqa: BLE001  (a traceback would print local paths)
