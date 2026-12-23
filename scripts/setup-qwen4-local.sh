@@ -4292,6 +4292,10 @@ main() {
   if (( UPDATE_PROFILE == 1 )); then
     report_update_changes
   fi
+  # Again: a download takes long, and the server can have been started meanwhile.
+  READY_PROBLEMS=""
+  check_running_server
+  [[ -z "${READY_PROBLEMS}" ]] || die "The model files are in place, but the setup files were not changed. Stop the server, then run the same command again:${READY_PROBLEMS}"
   write_user_files
 
   case ":${PATH}:" in

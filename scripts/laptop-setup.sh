@@ -24,8 +24,10 @@ stops, before it installs, when a measured read speed is low for it.
   --read-speed <n>   Cold read speed in tokens per second, measured by you
   --speed-file <path>
                      A result file of speed-check.py that is not in its own folder
-  --measure          Also run the speed check after the install (30 minutes or
-                       more, on mains power), and set the limits from it
+  --measure          Run the speed check before the install (30 minutes or
+                       more, on mains power), and set the limits from it. It
+                       needs Splash 1.9.1 to be there. If it stops, nothing
+                       is installed
   --skip-agent       Leave the small coding task out of the check
   -h, --help         Show this help
 EOF
@@ -39,7 +41,9 @@ step() { printf '\n== %s ==\n' "$*" >&2; }
 # local changes in the way, the copy that is here is used, and that is said.
 update_repo() {
   local repo="$1"
-  GIT_TERMINAL_PROMPT=0 git -C "${repo}" -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=30 pull --ff-only --quiet
+  # This variable would win over the option below.
+  unset GIT_SSL_NO_VERIFY
+  GIT_TERMINAL_PROMPT=0 git -C "${repo}" -c http.sslVerify=true -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=30 pull --ff-only --quiet
 }
 
 # Everything is in one function, so an update that replaces this file while it
@@ -126,14 +130,23 @@ main() {
     # Before a long download: the check at the end needs the port and the memory.
     python3 -I -B "${here}/candidate_check.py" "${name}" --only-look || die "Nothing was installed."
 
+    if (( measure == 1 )); then
+      # What would stop the install is said before the long run, not after it. An old
+      # result that says "did not fit" ends this look too; that one is for the speed check.
+      local look
+      if ! look="$("${setup[@]}" --install-omp --dry-run 2>&1 >/dev/null)" && [[ "${look}" == *"The real run would stop here:"* ]]; then
+        printf '%s\n' "${look}" >&2
+        die "Nothing was measured and nothing was installed."
+      fi
+      # First: it looks at power, memory and the Splash version before it downloads, and
+      # an old result that says "did not fit" would stop the install. The install then
+      # finds the files and the new result by itself.
+      step "Measure the read speed"
+      python3 -I -B "${here}/speed-check.py" --only "${name}" --yes || die "The speed check stopped (see above). Nothing was installed. If memory, swap or memory pressure was the reason, the model does not fit beside what is open: close apps and run the same command again, or install the other one. After any other stop you can also leave out --measure: the setup then installs with limits from an assumed speed."
+    fi
+
     step "Install ${name}"
     "${setup[@]}" --install-omp || die "The install stopped (see above)."
-
-    if (( measure == 1 )); then
-      step "Measure the read speed"
-      python3 -I -B "${here}/speed-check.py" --only "${name}" --yes || die "The speed check stopped (see above). The setup is installed with the limits it had. If memory, swap or memory pressure was the reason, the model does not fit beside what is open: close apps and measure again, or install the other one."
-      "${setup[@]}" --update-profile || die "The new limits were not written (see above). The setup is installed with the limits it had."
-    fi
   fi
 
   step "Check ${name}"

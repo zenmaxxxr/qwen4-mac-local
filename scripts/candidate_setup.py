@@ -197,14 +197,14 @@ class Unusable(Exception):
 
 def measured(name: str, root: Path, path: Path, how: str = "") -> Speed:
     """The slowest cold read of the largest size in a result file of the speed check.
-    A result of this Mac that says the model does not fit refuses the install."""
+    A result of this Mac and this Splash version that says the model does not fit refuses the install."""
     unusable = Unusable(f"cannot be read as a result for {name}")
     try:
         if not path.is_file():
             raise unusable
         data = json.loads(path.read_text())
         mac = (data["chip"], data["memory_gb"])
-        peak, stop = data["peak_gib"], data["stop"]
+        peak, stop, engine = data["peak_gib"], data["stop"], data["splash"]
         if data["schema"] != 1 or data["model"] != name or stop not in sc.STOP_WORDS:
             raise unusable
         if type(peak) not in (int, float) or not math.isfinite(peak) or peak <= 0:
@@ -220,6 +220,8 @@ def measured(name: str, root: Path, path: Path, how: str = "") -> Speed:
         raise unusable from None
     if mac != (sc.chip_name(), round(sc.memory_bytes() / sc.GIB)):
         raise Unusable("is from another Mac")
+    if engine != sc.ENGINE_VERSION:
+        raise Unusable("is from another Splash version")
     if stop in sc.NO_FIT or peak > sc.MEMORY_LIMIT_GIB:
         other = next(n for n in CANDIDATES if n != name)
         raise sc.Refused(

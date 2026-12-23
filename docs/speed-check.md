@@ -80,5 +80,5 @@ The block has no names, paths or addresses.
 | `--yes` | Download without the question |
 | `--dir`, `--port` | Another folder or port |
 | `--skip-power-check` | For a desktop Mac: no check for mains power or Low Power Mode |
-| `--other-version` | Measure with another Splash version |
+| `--other-version` | Measure with another Splash version. The candidate setup does not use such a result |
 | `--keep-log` | Keep the engine's log. It holds local paths, so do not share it |
