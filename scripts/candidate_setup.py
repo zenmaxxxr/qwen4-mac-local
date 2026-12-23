@@ -172,7 +172,7 @@ def usual_folder(root: Path) -> bool:
 def measure_command(name: str, root: Path) -> str:
     """The command that measures this model; it reuses the files in root."""
     text = f"python3 {sc.shown(HERE / 'speed-check.py')} --only {name}"
-    return text if usual_folder(root) else f'{text} --dir "{root}"'
+    return text if usual_folder(root) else f"{text} --dir {shlex.quote(str(root))}"
 
 
 def install_command(name: str, root: Path, speed_file: Path | None = None) -> str:

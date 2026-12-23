@@ -87,6 +87,23 @@ main() {
     bad_usage "--measure does not go with --dry-run, --read-speed or --speed-file."
   fi
 
+  if (( dry == 0 && check_only == 0 && update == 1 )) && [[ "${LAPTOP_SETUP_UPDATED:-0}" != 1 ]]; then
+    step "Update"
+    local before after
+    before="$(git -C "${repo}" rev-parse HEAD 2>/dev/null || true)"
+    if update_repo "${repo}"; then
+      after="$(git -C "${repo}" rev-parse HEAD 2>/dev/null || true)"
+      if [[ "${before}" != "${after}" ]]; then
+        # The new version goes on from here. bash 3.2 stops at an empty list without the ${...+}.
+        LAPTOP_SETUP_UPDATED=1 exec bash "${here}/laptop-setup.sh" ${original[@]+"${original[@]}"}
+      fi
+      printf '[INFO] Up to date.\n' >&2
+    else
+      printf '[WARN] The update did not work. Going on with the copy that is here.\n' >&2
+    fi
+  fi
+
+  # Not before the update, which can change the default.
   local setup=(bash "${here}/setup-qwen4-local.sh")
   if [[ -n "${name}" ]]; then
     setup+=(--profile "${name}")
@@ -106,22 +123,6 @@ main() {
   fi
 
   if (( check_only == 0 )); then
-    if (( update == 1 )) && [[ "${LAPTOP_SETUP_UPDATED:-0}" != 1 ]]; then
-      step "Update"
-      local before after
-      before="$(git -C "${repo}" rev-parse HEAD 2>/dev/null || true)"
-      if update_repo "${repo}"; then
-        after="$(git -C "${repo}" rev-parse HEAD 2>/dev/null || true)"
-        if [[ "${before}" != "${after}" ]]; then
-          # The new version goes on from here. bash 3.2 stops at an empty list without the ${...+}.
-          LAPTOP_SETUP_UPDATED=1 exec bash "${here}/laptop-setup.sh" ${original[@]+"${original[@]}"}
-        fi
-        printf '[INFO] Up to date.\n' >&2
-      else
-        printf '[WARN] The update did not work. Going on with the copy that is here.\n' >&2
-      fi
-    fi
-
     # Before a long download: the check at the end needs the port and the memory.
     python3 -I -B "${here}/candidate_check.py" "${name}" --only-look || die "Nothing was installed."
 

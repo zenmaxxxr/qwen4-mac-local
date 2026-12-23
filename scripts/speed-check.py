@@ -56,6 +56,7 @@ WARM_UP_TOKENS = 5000
 WARM_UPS = 3  # at most, while the split is still pending
 PENDING_S = 20
 COLD_TOKENS = 512  # more than this from the cache is not a cold read
+CACHED_SHARE = 0.5  # a repeated prompt must get more than this part from the cache
 # How a run ended, in one word for the result file. With these the model does not fit:
 NO_FIT = {
     "memory": f"the engine took more than {MEMORY_LIMIT_GIB} GiB",
@@ -1241,6 +1242,11 @@ def warm_up(engine: Engine, row: dict, facts: dict) -> float:
 
 def not_cold(result: dict) -> bool:
     return result["cached"] > COLD_TOKENS
+
+
+def from_cache(result: dict) -> bool:
+    """Most of the prompt came from the cache, and more than any cold read may have."""
+    return not_cold(result) and result["cached"] > CACHED_SHARE * result["prompt"]
 
 
 def series(engine: Engine, row: dict) -> None:

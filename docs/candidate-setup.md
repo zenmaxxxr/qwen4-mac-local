@@ -20,7 +20,7 @@ It does this, in this order:
 1. Looks if a model server runs. If so it stops there and says how to end it. It never stops a server that it did not start.
 2. Updates this repo (`git pull --ff-only`). If that fails it says so and goes on with the copy you have.
 3. Installs the setup: `setup-qwen4-local.sh --install-omp` with `--profile <name>`, or with `--default-candidate` when you gave no name.
-4. Checks it: starts the server, reads about 7K tokens cold and once more, gives omp one small coding task, stops the server, and prints one table. Copy the lines from `BEGIN` to `END`.
+4. Checks it: starts the server, reads about 7K tokens cold and once more (then most of them must come from the cache), gives omp one small coding task, stops the server, and prints one table. Copy the lines from `BEGIN` to `END`.
 
 Close big apps first: the check needs 21 GiB of free memory. Splash 1.9.1 or later is installed with Homebrew when it is missing. omp needs [Bun](https://bun.sh) 1.4.4 or later: `brew install oven-sh/bun/bun`.
 
@@ -111,12 +111,18 @@ The table has numbers and fixed words only. The logs `check-server.log` and `che
 
 ## Remove it
 
-Stop the server, remove the start script (then the speed check may delete the model files), and delete the rest. The line with `shasum` removes the instruction only if you did not change it; it prints `FAILED` and keeps the file if you did.
+Stop the server, remove the start script (then the speed check may delete the model files), and delete the rest. The line with `shasum` removes the instruction only if you did not change it; it prints `FAILED` and keeps the file if you did. Every other line deletes files of this setup by name, so a file of yours stays.
 
 ```bash
 qwen4-splash-stop
 rm ~/.local/bin/qwen4-splash-start ~/.local/bin/qwen4-splash-stop ~/.local/bin/omp-qwen4
 shasum -a 256 -c ~/.local/state/qwen4-splash/instruction.sha256 && rm ~/.omp/agent/model-instructions/qwen4-mac-local.md
-rm -r ~/.config/qwen4-splash
+rm -f ~/.local/state/qwen4-splash/instruction.sha256 ~/.local/state/qwen4-splash/port
+rm -f ~/.local/state/qwen4-splash/splash.log ~/.local/state/qwen4-splash/check-server.log ~/.local/state/qwen4-splash/check-omp.log
+rm -f ~/.config/qwen4-splash/omp/local.yml ~/.config/qwen4-splash/omp/local-splash.ts ~/.config/qwen4-splash/omp/keep-task.ts
 python3 ~/qwen4-mac-local/scripts/speed-check.py --remove
 ```
+
+`~/.local/state/qwen4-splash/backups` stays, if it is there. It has your old files: copies of what the installer replaced, with any change you made in them. Look through them and delete by hand what you do not need.
+
+The engine's own prompt cache stays too. See [SSD prompt cache](work-laptop-setup.md#ssd-prompt-cache).

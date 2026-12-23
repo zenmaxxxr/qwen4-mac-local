@@ -256,6 +256,8 @@ def failures(row: dict, setup: dict, agent: bool) -> list[str]:
             bad.append("the first read was not cold")
         elif read_tps(cold) < SLOW_SHARE * setup["speed"]:
             bad.append("reads slower than the limits expect, run the speed check")
+    if (again := row.get("again")) and not sc.from_cache(again):
+        bad.append("the cache did not work, the same prompt was read again")
     if agent and row["stop"] == "none":
         if row["task_exit"]:
             bad.append("omp ended with an error")
@@ -289,7 +291,12 @@ def table(name: str, setup: dict, row: dict, bad: list[str]) -> str:
             f"cold read, {READ_LABEL}",
             f"{read_tps(cold):.0f} tokens/s, {cold['read_s']:.1f} s" if cold else "-",
         ),
-        ("same prompt again", f"{again['read_s']:.1f} s" if again else "-"),
+        (
+            "same prompt again",
+            f"{again['read_s']:.1f} s, {again['cached']} of {again['prompt']} tokens from the cache"
+            if again
+            else "-",
+        ),
         ("writing", f"{cold['write_tps']:.1f} tokens/s" if cold else "-"),
         (
             "engine memory, highest",

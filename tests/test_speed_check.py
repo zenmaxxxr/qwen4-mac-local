@@ -119,7 +119,8 @@ class H(BaseHTTPRequestHandler):
             for name, value in act.items():
                 (state / name).write_text(value)
         n = len(text) // 3
-        cached = n - 5 if text in seen else cfg.get("cached", {}).get(label, 128)
+        warm = n // 2 + cfg["over_half"] if "over_half" in cfg else n - 5
+        cached = warm if text in seen else cfg.get("cached", {}).get(label, 128)
         seen.add(text)
         asked.append(label)
         k = body["max_tokens"]
@@ -548,6 +549,16 @@ def test_a_run_cut_short_keeps_the_old_result(tmp_path: Path) -> None:
     path.unlink()
     sc.save_result(tmp_path, facts, {**row, "stop_word": "interrupted"})
     assert not path.exists()
+
+
+def test_what_counts_as_from_the_cache() -> None:
+    sc = load_script()
+    for prompt, cached, good in (
+        *((7000, 0, False), (7000, 3500, False), (7000, 3501, True)),
+        # More than half of a short prompt is still what a cold read may have.
+        *((600, sc.COLD_TOKENS, False), (600, sc.COLD_TOKENS + 1, True)),
+    ):
+        assert sc.from_cache({"prompt": prompt, "cached": cached}) == good
 
 
 def test_block_format_is_stable() -> None:

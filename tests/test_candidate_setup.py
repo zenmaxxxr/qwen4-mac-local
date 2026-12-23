@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -340,10 +341,19 @@ def test_the_one_command_installs_and_checks(whole) -> None:
         *("port", "instruction.sha256"),
         *("check-server.log", "check-omp.log"),
     }
+    # What the installer and the check leave, the doc removes by name.
+    assert all(f" ~/.local/state/qwen4-splash/{n}" in remove_lines() for n in left)
+    assert "tokens from the cache" in table["same prompt again"]
     ours = ("candidate-check-", "qwen4-setup.", "omp-qwen4.")
     assert not [
         p for p in (laptop.tmp / "tmp").iterdir() if p.name.startswith(ours)
     ]
+
+
+def remove_lines() -> str:
+    """The commands under "Remove it" in the doc."""
+    doc = (REPO / "docs/candidate-setup.md").read_text().split("\n## Remove it\n")[1]
+    return re.search(r"```bash\n(.*?)```", doc, re.S)[1]
 
 
 def test_the_table_has_no_private_text(whole) -> None:
@@ -531,6 +541,12 @@ def test_the_measured_speed_is_used(laptop: Laptop, case: str) -> None:
     got = limits_of(laptop)
     assert got[:2] == (point, timeout) and text in got[2]
     assert ("assumption" in got[2]) == (case == "another Mac")
+
+
+def test_the_measure_command_can_be_pasted(tmp_path: Path) -> None:
+    root = tmp_path / """my model's "$HOME" folder"""
+    words = shlex.split(cs.measure_command("glimmer", root))
+    assert words[-4:] == ["--only", "glimmer", "--dir", str(root)]
 
 
 def test_a_speed_by_hand_wins(laptop: Laptop) -> None:
@@ -752,6 +768,11 @@ def commands(res: subprocess.CompletedProcess[str]) -> list[str]:
     return re.findall(r": bash \S+/laptop-setup\.sh (\w+)$", res.stderr, re.M)
 
 
+def default_lines(res: subprocess.CompletedProcess[str]) -> list[str]:
+    """The names in the lines that say which one is the default."""
+    return re.findall(r"No name was given, so this is .*: (\w+)$", res.stderr, re.M)
+
+
 @pytest.mark.parametrize("name", NAMES)
 def test_one_line_sets_the_default(laptop: Laptop, name: str) -> None:
     line = 'DEFAULT_PROFILE = "{}"  # set when the default is chosen\n'
@@ -763,6 +784,10 @@ def test_one_line_sets_the_default(laptop: Laptop, name: str) -> None:
         res = laptop.sh(*args, script=script)
         assert res.returncode == 0, both(res)
         assert f"Profile               : {name} (" in res.stdout
+        assert default_lines(res) == ([name] if script == "laptop-setup.sh" else [])
+    res = laptop.sh("--check-only", script="laptop-setup.sh")
+    assert res.returncode == 1 and f"{name} is not installed" in res.stderr
+    assert default_lines(res) == [name]
 
 
 def test_no_second_place_names_a_default() -> None:
@@ -1238,6 +1263,33 @@ def test_the_remove_line_of_the_doc(laptop: Laptop, changed: bool) -> None:
     assert laptop.instruction.exists() == changed
 
 
+def test_the_remove_lines_delete_only_our_files(laptop: Laptop) -> None:
+    lines = remove_lines()
+    assert not re.search(r"\brm\s+(-\w*[rR]|--recursive)", lines)
+    assert "backups" not in lines and "*" not in lines
+    assert laptop.sh("--profile", "glimmer").returncode == 0
+    laptop.instruction.parent.joinpath("other.md").write_text("mine")
+    state = laptop.home / ".local/state/qwen4-splash"
+    for name in ("splash.log", "check-server.log", "check-omp.log", "notes.txt"):
+        (state / name).write_text("x")
+    (state / "backups").mkdir()
+    (state / "backups/local.yml.bak.1").write_text("mine")
+    (laptop.omp_dir / "notes.txt").write_text("mine")
+    # Not the last line: it needs the copy of the repo in HOME.
+    keep = [x for x in lines.splitlines() if "speed-check.py" not in x]
+    laptop.command("bash", "-c", "\n".join(keep))
+    left = [p for p in snapshot(laptop.home) if not p.startswith(str(laptop.root))]
+    assert sorted(left) == sorted(
+        str(p)
+        for p in (
+            laptop.instruction.parent / "other.md",
+            state / "notes.txt",
+            state / "backups/local.yml.bak.1",
+            laptop.omp_dir / "notes.txt",
+        )
+    )
+
+
 @pytest.mark.skipif(os.getuid() == 0, reason="root can write everywhere")
 def test_a_read_only_instruction_folder_stops_first(laptop: Laptop) -> None:
     own_instruction(laptop)
@@ -1406,6 +1458,20 @@ def test_slower_than_the_limits_expect_is_a_failure(laptop: Laptop) -> None:
     assert res.returncode == 1 and "run the speed check" in cells(res)["result"]
 
 
+@pytest.mark.parametrize(("over_half", "result"), [(0, "FAIL"), (1, "PASS")])
+def test_the_second_read_must_come_from_the_cache(
+    laptop: Laptop, over_half: int, result: str
+) -> None:
+    assert laptop.sh("--profile", "glimmer").returncode == 0
+    laptop.engine(over_half=over_half)
+    res = laptop.check("glimmer", "--skip-agent")
+    table = cells(res)
+    assert re.search(r" s, \d+ of \d+ tokens from the cache$", table["same prompt again"])
+    assert res.returncode == (result == "FAIL"), both(res)
+    why = ": the cache did not work, the same prompt was read again"
+    assert table["result"] == result + (why if result == "FAIL" else "")
+
+
 def test_a_running_server_is_never_stopped(laptop: Laptop) -> None:
     assert laptop.sh("--profile", "glimmer").returncode == 0
     path = f"{laptop.bin}:/usr/bin:/bin"
@@ -1446,6 +1512,23 @@ def test_the_update_starts_the_new_version_once(
     pulls = [c for c in calls.splitlines() if "pull" in c]
     assert len(pulls) == 1 and "--ff-only" in pulls[0]
     assert res.stderr.count(f"== Install {args[0] if args else DEFAULT} ==") == 1
+
+
+def test_an_update_that_changes_the_default(laptop: Laptop) -> None:
+    path, s = laptop.repo / "scripts/candidate_setup.py", laptop.state
+    line = 'DEFAULT_PROFILE = "{}"'
+    old, new = line.format(DEFAULT), line.format(OTHER)
+    assert path.read_text().count(old) == 1
+    (s / "new.py").write_text(path.read_text().replace(old, new))
+    laptop.stub(
+        "git",
+        f'case "$*" in *rev-parse*) cat "{s}/git_head";; *pull*) cp "{s}/new.py" "{path}"; echo new > "{s}/git_head";; esac',
+    )
+    res = laptop.sh("--skip-agent", script="laptop-setup.sh")
+    assert res.returncode == 0, both(res)
+    assert default_lines(res) == [OTHER]
+    assert cells(res)["setup"] == OTHER
+    assert f"(profile: {OTHER})" in laptop.start.read_text()
 
 
 def test_measure_sets_the_limits(laptop: Laptop) -> None:
