@@ -32,10 +32,12 @@ PYTHON = "/usr/bin/python3" if Path("/usr/bin/python3").exists() else sys.execut
 USER, HOST, PRODUCT = "zz-user-canary", "zz-host-canary", "ZZProductCanary"
 
 FAKE_ENGINE = r"""
-import json, os, signal, subprocess, sys, time
+import json, os, signal, socket, subprocess, sys, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+# The server looks up its own name when it starts. On a GitHub Mac that takes 35 s each time.
+socket.getfqdn = lambda name="": name
 state = Path(sys.argv[1])
 argv = sys.argv[2:]
 cfg = json.loads((state / "engine.json").read_text())
