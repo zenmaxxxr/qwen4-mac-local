@@ -56,6 +56,13 @@ WARM_UP_TOKENS = 5000
 WARM_UPS = 3  # at most, while the split is still pending
 PENDING_S = 20
 COLD_TOKENS = 512  # more than this from the cache is not a cold read
+# How a run ended, in one word for the result file. With these the model does not fit:
+NO_FIT = {
+    "memory": f"the engine took more than {MEMORY_LIMIT_GIB} GiB",
+    "swap": f"swap grew by more than {SWAP_GROWTH_MB} MB",
+    "pressure": "memory pressure was not normal",
+}
+STOP_WORDS = ("none", *NO_FIT, "other")
 SIZES = ((7000, "7K"), (55000, "55K"), (110000, "110K"))
 CONTEXT = 262144
 RECALIBRATE = "--recalibrate-ane"
@@ -146,7 +153,11 @@ class Refused(Exception):
 
 
 class Stopped(Exception):
-    """Ends one model, with a short reason for the block."""
+    """Ends one model, with a short reason for the block and one of STOP_WORDS."""
+
+    def __init__(self, text: str, word: str = "other") -> None:
+        super().__init__(text)
+        self.word = word
 
 
 class Ended(Stopped):
@@ -937,12 +948,17 @@ class Engine:
         self.swap[1], level = swap_and_pressure()
         if now.get("footprint", 0) > MEMORY_LIMIT_GIB * GIB:
             raise Stopped(
-                f"engine memory {now['footprint'] / GIB:.1f} GiB is over {MEMORY_LIMIT_GIB} GiB"
+                f"engine memory {now['footprint'] / GIB:.1f} GiB is over {MEMORY_LIMIT_GIB} GiB",
+                "memory",
             )
         if self.swap[1] - self.swap0 > SWAP_GROWTH_MB:
-            raise Stopped(f"swap grew by {self.swap[1] - self.swap0:.0f} MB")
+            raise Stopped(
+                f"swap grew by {self.swap[1] - self.swap0:.0f} MB", "swap"
+            )
         if level != 1:
-            raise Stopped(f"memory pressure is not normal (level {level})")
+            raise Stopped(
+                f"memory pressure is not normal (level {level})", "pressure"
+            )
 
     def watch(self, work, limit: float, keep=None):
         """work() in a thread, with check() every POLL_S seconds until it ends, and once after.
@@ -1295,10 +1311,10 @@ def measure(row: dict, args: argparse.Namespace, root: Path, facts: dict) -> Non
                 row["ratio"] = warm_up(engine, row, facts)
                 series(engine, row)
     except Stopped as e:
-        row["stop"] = str(e)
+        row["stop"], row["stop_word"] = str(e), e.word
         say(f"{name}: stopped, {e}")
     except Interrupted:
-        row["stop"] = "interrupted"
+        row["stop"] = row["stop_word"] = "interrupted"
     row["swap"].append(swap_or_none())
 
 
@@ -1331,31 +1347,34 @@ def table_cache(
 
 def new_row(name: str, **more: object) -> dict:
     row = {"name": name, "neural": "-", "recalibrated": "no", "stop": "none"}
-    return {**row, "sizes": [], "tables": [], **more}
+    return {**row, "stop_word": "none", "sizes": [], "tables": [], **more}
 
 
 def save_result(root: Path, facts: dict, row: dict) -> None:
     """The cold reads of one model as a small file, from which setup-qwen4-local.sh works out its
-    limits. Like the block it holds numbers and fixed words only. A cut-short run changes nothing."""
+    limits. Like the block it holds numbers and fixed words only. That the model does not fit is always
+    written. Any other run without all sizes replaces no older result, and Ctrl-C writes nothing."""
     colds = [(s["label"], s.get("cold")) for s in row["sizes"]]
     reads = [
         {"size": label, "read_tps": round(c["prompt"] / max(c["read_s"], 1e-3), 1)}
         for label, c in colds
         if c and not not_cold(c)
     ]
-    if not reads or row["stop"] == "interrupted":
-        return
+    path, word = root / RESULTS[row["name"]], row["stop_word"]
+    if word not in NO_FIT:
+        whole = word == "none" and any(r["size"] == SIZES[-1][1] for r in reads)
+        if not reads or word == "interrupted" or (path.exists() and not whole):
+            return
     data = {
         "schema": 1,
         "model": row["name"],
         "chip": facts["chip"],
         "memory_gb": facts["memory_gb"],
         "splash": facts["engine"],
-        "peak_gib": round(row["peak"]["footprint"] / GIB, 2),
-        "stop": row["stop"],
+        "peak_gib": round(row["peak"]["footprint"] / GIB, 3),
+        "stop": word,
         "cold_reads": reads,
     }
-    path = root / RESULTS[row["name"]]
     try:
         part_of(path).write_text(json.dumps(data, indent=1) + "\n")
         os.replace(part_of(path), path)

@@ -38,7 +38,7 @@ The [candidate setup](candidate-setup.md) uses this same folder, so nothing is d
 4. If the engine reports the Neural Engine part of `glimmer` as `refused`, `no_gain` or `unavailable` after the warm-up, loads it once more with a new calibration.
 5. Reads the 55K text two more times with `thinkingcap`, each from a fresh load, with `--ple-file-cache off` and then `on`.
 6. Prints the block of a model as soon as it is done. If something stops, the block has the numbers up to there.
-7. Writes the cold reading speeds of the model to `speed-<name>.json` in its folder. The candidate setup works out its limits from it. The file has numbers and fixed words only.
+7. Writes the cold reading speeds of the model to `speed-<name>.json` in its folder. The candidate setup works out its limits from it. The file has numbers and fixed words only; one word says how the run ended: `none` (no stop), `memory`, `swap`, `pressure` or `other`. A run that did not get to the end replaces no older result, unless it showed that the model does not fit (`memory`, `swap` or `pressure`). Ctrl-C writes nothing.
 
 A model is stopped when swap grows by more than 50 MB, memory pressure leaves normal, or the engine takes more than 20.5 GiB or its memory cannot be read. It is not loaded again after that. Ctrl-C stops and unloads; a second Ctrl-C does it faster.
 

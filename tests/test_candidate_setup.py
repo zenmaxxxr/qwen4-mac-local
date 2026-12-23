@@ -83,6 +83,23 @@ sys.exit(0)
 """
 
 
+def result_data(name: str, **changes: object) -> dict[str, object]:
+    return {
+        "schema": 1,
+        "model": name,
+        "chip": "Apple M3 Pro",
+        "memory_gb": 36,
+        "splash": "1.9.1",
+        "peak_gib": 19.8,
+        "stop": "none",
+        "cold_reads": [
+            {"size": "7K", "read_tps": 900.0},
+            {"size": "110K", "read_tps": 200.0},
+        ],
+        **changes,
+    }
+
+
 class Laptop(Mac):
     """The pretend 36 GB Mac with a copy of this repo and nothing installed."""
 
@@ -176,22 +193,9 @@ class Laptop(Mac):
 
     def result(self, name: str, **changes: object) -> None:
         """What speed-check.py writes for a measured model."""
-        data = {
-            "schema": 1,
-            "model": name,
-            "chip": "Apple M3 Pro",
-            "memory_gb": 36,
-            "splash": "1.9.1",
-            "peak_gib": 19.8,
-            "stop": "none",
-            "cold_reads": [
-                {"size": "7K", "read_tps": 900.0},
-                {"size": "110K", "read_tps": 200.0},
-            ],
-        }
         cs.sc.make_folder(self.root)
         path = self.root / cs.sc.RESULTS[name]
-        path.write_text(json.dumps({**data, **changes}))
+        path.write_text(json.dumps(result_data(name, **changes)))
 
     @property
     def omp_dir(self) -> Path:
@@ -516,15 +520,7 @@ READS = {
         1200,
         "150 tokens/s, measured",
     ),
-    "only a small size": (
-        {"cold_reads": [{"size": "55K", "read_tps": 200.0}]},
-        157_000,
-        1200,
-        "only 55K tokens",
-    ),
     "another Mac": ({"chip": "Apple M5 Max"}, 130_000, 1200, "from another Mac"),
-    "too much memory": ({"peak_gib": 20.6}, 157_000, 1200, "MEMORY TOO HIGH"),
-    "a stop": ({"stop": "swap grew by 90 MB"}, 157_000, 1200, "stopped early"),
 }
 
 
@@ -542,6 +538,9 @@ def test_a_speed_by_hand_wins(laptop: Laptop) -> None:
     point, timeout, text = limits_of(laptop, "--read-speed", "150")
     assert (point, timeout) == (118_000, 1200)
     assert "150 tokens/s, given with --read-speed" in text
+    res = laptop.sh("--profile", "glimmer", "--read-speed", "150")
+    assert res.returncode == 0, both(res)
+    assert setting(laptop.overlay, "thresholdTokens") == 118_000
 
 
 BROKEN = {
@@ -607,10 +606,119 @@ def test_a_named_result_of_no_use_stops(laptop: Laptop, case: str) -> None:
     assert snapshot(laptop.home) == before and not laptop.lines("curl")
 
 
-def test_a_named_result_with_too_much_memory_warns(laptop: Laptop) -> None:
-    path = named_result(laptop, peak_gib=20.6)
-    point, _, text = limits_of(laptop, f"--speed-file={path}")
-    assert point == 157_000 and "MEMORY TOO HIGH" in text
+def one_read(size: object, tps: object) -> dict[str, object]:
+    return {"cold_reads": [{"size": size, "read_tps": tps}]}
+
+
+UNUSABLE = {
+    **{f"size {x!r}": one_read(x, 200.0) for x in ("110", "110k", "K", "-110K", 110)},
+    **{
+        f"speed {x!r}": one_read("110K", x)
+        for x in (float("nan"), float("inf"), 0, -200.0, "200", True, None)
+    },
+    **{
+        f"peak {x!r}": {"peak_gib": x}
+        for x in (float("nan"), float("inf"), 0, -1.0, "19.8", True, None)
+    },
+    "huge peak": {"peak_gib": 10**400},
+    "one bad read": {
+        "cold_reads": [
+            {"size": "110K", "read_tps": 200.0},
+            {"size": "7K", "read_tps": 0},
+        ]
+    },
+    "no read": {"cold_reads": []},
+    "only 7K": one_read("7K", 900.0),
+    "interrupted after 55K": {"stop": "interrupted", **one_read("55K", 300.0)},
+    "stopped after 55K": {"stop": "other", **one_read("55K", 300.0)},
+    "stopped after 110K": {"stop": "other"},
+    "unknown word": {"stop": "swap grew by 90 MB"},
+    "stop is a list": {"stop": []},
+    "another schema": {"schema": 2},
+}
+
+
+@pytest.mark.parametrize("case", UNUSABLE)
+def test_only_a_whole_and_valid_result_counts(
+    case: str, tmp_path: Path, monkeypatch, capsys
+) -> None:
+    monkeypatch.setattr(cs.sc, "chip_name", lambda: "Apple M3 Pro")
+    monkeypatch.setattr(cs.sc, "memory_bytes", lambda: 36 * cs.sc.GIB)
+    path = tmp_path / cs.sc.RESULTS["glimmer"]
+    path.write_text(json.dumps(result_data("glimmer")))
+    assert cs.read_speed("glimmer", tmp_path).tps == 200
+    path.write_text(json.dumps(result_data("glimmer", **UNUSABLE[case])))
+    # The found file: a warning, and the next source.
+    assert cs.read_speed("glimmer", tmp_path) == cs.assumed("glimmer")
+    err = capsys.readouterr().err
+    assert err.startswith("[WARN]") and "not used" in err
+    # The same file named with --speed-file: a stop.
+    with pytest.raises(cs.sc.Refused, match="given with --speed-file"):
+        cs.read_speed("glimmer", tmp_path, speed_file=path)
+
+
+UNFIT = {
+    "memory after 7K": (
+        {"stop": "memory", "peak_gib": 20.7, **one_read("7K", 900.0)},
+        "memory",
+    ),
+    "memory before the first read": ({"stop": "memory", "cold_reads": []}, "memory"),
+    "swap": ({"stop": "swap"}, "swap"),
+    "pressure": ({"stop": "pressure"}, "pressure"),
+    "high peak without a stop": ({"peak_gib": 20.6}, "memory"),
+}
+
+
+@pytest.mark.parametrize("case", UNFIT)
+def test_a_model_that_did_not_fit_is_refused(laptop: Laptop, case: str) -> None:
+    changes, word = UNFIT[case]
+    laptop.result("glimmer", **changes)
+    found = snapshot(laptop.home)
+    tries = [
+        laptop.sh("--profile", "glimmer"),
+        laptop.sh("glimmer", script="laptop-setup.sh"),
+    ]
+    assert snapshot(laptop.home) == found
+    path = named_result(laptop, **changes)
+    named = snapshot(laptop.home)
+    tries.append(laptop.sh("--profile", "glimmer", "--speed-file", path))
+    assert snapshot(laptop.home) == named and not laptop.lines("curl")
+    for res in tries:
+        assert res.returncode == 1, both(res)
+        assert "did not fit on this Mac" in res.stderr
+        assert cs.sc.NO_FIT[word] in res.stderr
+        peak = changes.get("peak_gib", 19.8)
+        assert f"highest memory was {peak} GiB" in res.stderr
+        assert "speed-check.py --only glimmer\n" in res.stderr
+        assert commands(res) == ["thinkingcap"]
+
+
+def test_a_speed_by_hand_does_not_say_that_it_fits(laptop: Laptop) -> None:
+    by_hand = ("--profile", "glimmer", "--read-speed", "300")
+    path = named_result(laptop, stop="swap")
+    laptop.result("glimmer")  # a good found result does not hide the named one
+    before = snapshot(laptop.home)
+    tries = [laptop.sh(*by_hand, "--speed-file", path)]
+    assert snapshot(laptop.home) == before
+    Path(path).write_text(json.dumps(result_data("glimmer")))
+    laptop.result("glimmer", stop="swap")  # and the other way round
+    before = snapshot(laptop.home)
+    tries += [
+        laptop.sh(*by_hand),
+        laptop.sh(*by_hand[:2], "--speed-file", path),
+        laptop.sh("glimmer", *by_hand[2:], script="laptop-setup.sh"),
+    ]
+    assert snapshot(laptop.home) == before and not laptop.lines("curl")
+    for res in tries:
+        assert res.returncode == 1 and "did not fit on this Mac" in res.stderr
+        assert "speed-check.py --only glimmer\n" in res.stderr
+
+
+def test_an_unfit_result_of_another_mac_does_not_refuse(laptop: Laptop) -> None:
+    laptop.result("glimmer", stop="memory", chip="Apple M5 Max")
+    assert limits_of(laptop, "--read-speed", "150")[0] == 118_000
+    point, _, text = limits_of(laptop)
+    assert point == 130_000 and "from another Mac" in text
 
 
 @pytest.mark.parametrize("speed", ["0", "-5", "fast", "1e9", "", "nan", "200000"])
@@ -925,12 +1033,79 @@ def test_another_profile_puts_the_candidate_files_away(laptop: Laptop) -> None:
     assert "keep-task" not in launcher and "startup:" not in laptop.overlay
 
 
-def test_own_files_are_not_replaced(laptop: Laptop) -> None:
-    laptop.omp_dir.mkdir(parents=True)
-    (laptop.omp_dir / "keep-task.ts").write_text("mine")
+# --- files of someone else in the way ---
+TARGETS = [
+    ".local/bin/qwen4-splash-start",
+    ".local/bin/qwen4-splash-stop",
+    ".local/bin/omp-qwen4",
+    ".config/qwen4-splash/omp/local-splash.ts",
+    ".config/qwen4-splash/omp/local.yml",
+    ".config/qwen4-splash/omp/keep-task.ts",
+]
+
+
+def put(laptop: Laptop, target: str) -> Path:
+    path = laptop.home / target
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("mine\n")
+    return path
+
+
+def test_the_list_of_targets_is_whole(whole) -> None:
+    _, laptop, _ = whole
+    folders = (laptop.home / ".local/bin", laptop.omp_dir)
+    files = {p for folder in folders for p in folder.iterdir()}
+    assert files == {laptop.home / t for t in TARGETS}
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_a_foreign_file_in_the_way_stops_first(laptop: Laptop, target: str) -> None:
+    path = put(laptop, target)
+    before = snapshot(laptop.home)
+    for args in (["--dry-run"], []):
+        res = laptop.sh("--profile", "glimmer", *args)
+        assert res.returncode == 1, both(res)
+        assert f"{path} is not generated by this script. Move it away" in res.stderr
+        assert "Install complete" not in res.stdout
+        assert snapshot(laptop.home) == before and not laptop.lines("curl")
+
+
+def test_every_file_in_the_way_is_listed(laptop: Laptop) -> None:
+    paths = [put(laptop, t) for t in TARGETS[:-1]]
+    link = laptop.home / TARGETS[-1]
+    link.symlink_to(paths[0])
+    own_instruction(laptop)
+    before = snapshot(laptop.home)
+    res = laptop.sh("--default-candidate")
+    assert res.returncode == 1 and snapshot(laptop.home) == before
+    for path in (*paths, link, laptop.instruction):
+        assert f"  - {path} is " in res.stderr
+    assert f"{link} is a symlink" in res.stderr and link.is_symlink()
+
+
+@pytest.mark.parametrize("args", [[], ["--measure"]])
+def test_no_check_after_an_install_that_stopped(
+    laptop: Laptop, args: list[str]
+) -> None:
+    put(laptop, TARGETS[2])
+    before = snapshot(laptop.home)
+    res = laptop.sh("glimmer", "--no-update", *args, script="laptop-setup.sh")
+    assert res.returncode == 1 and "The install stopped" in res.stderr
+    assert "== Install glimmer ==" in res.stderr
+    assert "== Check" not in res.stderr and "== Measure" not in res.stderr
+    assert not laptop.lines("loads") and not laptop.lines("curl")
+    assert snapshot(laptop.home) == before
+
+
+def test_our_own_older_file_is_backed_up_and_replaced(laptop: Laptop) -> None:
+    assert laptop.sh("--profile", "glimmer").returncode == 0
+    path, new = laptop.omp_dir / "local.yml", laptop.overlay
+    path.write_text(new + "# older\n")
     res = laptop.sh("--profile", "glimmer")
-    assert res.returncode == 0 and "ACTION NEEDED" in res.stdout
-    assert (laptop.omp_dir / "keep-task.ts").read_text() == "mine"
+    assert res.returncode == 0 and f"Updated {path}" in res.stdout
+    assert laptop.overlay == new
+    (backup,) = (laptop.home / ".local/state/qwen4-splash/backups").iterdir()
+    assert backup.read_text() == new + "# older\n"
 
 
 # --- the instruction in omp's own folder ---
@@ -939,53 +1114,99 @@ def own_instruction(laptop: Laptop, text: str = "mine\n") -> None:
     laptop.instruction.write_text(text)
 
 
-def instruction_backups(laptop: Laptop) -> list[Path]:
-    folder = laptop.home / ".local/state/qwen4-splash/backups"
-    return list(folder.glob("qwen4-mac-local.md.*"))
-
-
 def test_instruction_when_there_is_none(laptop: Laptop) -> None:
     res = laptop.sh("--profile", "glimmer")
     assert res.returncode == 0 and f"Created {laptop.instruction}" in res.stdout
-    assert laptop.instruction.is_file() and not instruction_backups(laptop)
+    assert laptop.instruction.is_file()
 
 
 def test_an_identical_instruction_is_left_without_a_word(laptop: Laptop) -> None:
     assert laptop.sh("--profile", "glimmer").returncode == 0
     laptop.instruction.chmod(0o600)
+    # Also without the record: the same content is enough.
+    (laptop.home / ".local/state/qwen4-splash/instruction.sha256").unlink()
     before = laptop.instruction.stat()
-    for args in ([], ["--dry-run"]):
+    for args in (["--dry-run"], []):
         res = laptop.sh("--profile", "glimmer", *args)
         assert res.returncode == 0 and laptop.instruction.name not in both(res)
     after = laptop.instruction.stat()
     assert (after.st_ino, after.st_mode) == (before.st_ino, before.st_mode)
-    assert not instruction_backups(laptop)
 
 
-@pytest.mark.parametrize("old", ["mine\n", ""])
-def test_another_instruction_is_backed_up_first(laptop: Laptop, old: str) -> None:
-    own_instruction(laptop, old)
-    plan = laptop.sh("--profile", "glimmer", "--dry-run")
-    assert f"replace    {laptop.instruction}" in plan.stdout
-    assert laptop.instruction.read_text() == old
-    res = laptop.sh("--profile", "glimmer")
-    assert res.returncode == 0, both(res)
-    (backup,) = instruction_backups(laptop)
-    assert backup.read_text() == old
-    said = [x for x in res.stderr.splitlines() if "with other content" in x]
-    assert len(said) == 1 and str(backup) in said[0]
-    assert str(laptop.instruction) in said[0]
-    assert "Before you finish" in laptop.instruction.read_text()
-
-
-def test_undo_removes_our_instruction_and_names_the_old_one(laptop: Laptop) -> None:
-    own_instruction(laptop)
+def test_our_own_older_instruction_is_replaced(laptop: Laptop) -> None:
+    # The two setups have different texts, so the other one's file is an older one of ours.
     assert laptop.sh("--profile", "glimmer").returncode == 0
-    (backup,) = instruction_backups(laptop)
+    old = laptop.instruction.read_text()
+    plan = laptop.sh("--profile", "thinkingcap", "--dry-run")
+    assert f"update     {laptop.instruction}" in plan.stdout
+    assert laptop.instruction.read_text() == old
+    res = laptop.sh("--profile", "thinkingcap")
+    assert res.returncode == 0 and f"Updated {laptop.instruction}" in res.stdout
+    assert laptop.instruction.read_text() != old
+    # The new one is recorded, so it is ours again.
+    assert laptop.sh("--profile", "glimmer").returncode == 0
+    assert laptop.instruction.read_text() == old
+
+
+FOREIGN = [
+    *("differs", "empty", "changed by the user", "unreadable"),
+    *("link to a file", "link to our text", "dead link", "folder"),
+]
+
+
+@pytest.mark.parametrize("case", FOREIGN)
+def test_an_instruction_that_is_not_ours_stops_first(laptop: Laptop, case: str) -> None:
+    path, elsewhere = laptop.instruction, laptop.home / "notes.md"
+    if case in ("changed by the user", "link to our text"):
+        assert laptop.sh("--profile", "glimmer").returncode == 0
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if case == "changed by the user":
+        path.write_text(path.read_text() + "And be brief.\n")
+    elif case == "link to our text":
+        path.rename(elsewhere)
+        path.symlink_to(elsewhere)
+    elif case == "link to a file":
+        elsewhere.write_text("mine\n")
+        path.symlink_to(elsewhere)
+    elif case == "dead link":
+        path.symlink_to("nowhere")
+    elif case == "folder":
+        path.mkdir()
+    else:
+        path.write_text("" if case == "empty" else "mine\n")
+    before, loads = snapshot(laptop.home), len(laptop.lines("curl"))
+    link = os.readlink(path) if path.is_symlink() else None
+    if case == "unreadable":
+        path.chmod(0)
+    try:
+        tries = [laptop.sh("--profile", "glimmer", *a) for a in (["--dry-run"], [])]
+    finally:
+        if case == "unreadable":
+            path.chmod(0o644)
+    for res in tries:
+        assert res.returncode == 1, both(res)
+        assert f"  - {path} is there, and it is not" in res.stderr
+        assert "Move it away or rename it, then run this again" in res.stderr
+    assert f"STOP       {path}" in tries[0].stdout
+    assert snapshot(laptop.home) == before and len(laptop.lines("curl")) == loads
+    assert (os.readlink(path) if path.is_symlink() else None) == link
+
+
+def test_undo_removes_our_instruction(laptop: Laptop) -> None:
+    assert laptop.sh("--profile", "glimmer").returncode == 0
     res = laptop.sh("--profile", "36gb-tight", "--skip-download")
     assert res.returncode == 0 and not laptop.instruction.exists()
-    assert f"Removed {laptop.instruction}" in res.stdout and str(backup) in res.stderr
-    assert backup.read_text() == "mine\n"
+    assert f"Removed {laptop.instruction}" in res.stdout
+
+
+def test_undo_keeps_a_link(laptop: Laptop) -> None:
+    assert laptop.sh("--profile", "glimmer").returncode == 0
+    elsewhere = laptop.home / "notes.md"
+    laptop.instruction.rename(elsewhere)
+    laptop.instruction.symlink_to(elsewhere)
+    res = laptop.sh("--profile", "36gb-tight", "--skip-download")
+    assert res.returncode == 0 and laptop.instruction.is_symlink()
+    assert elsewhere.exists() and "in place" in res.stderr
 
 
 def test_undo_keeps_an_instruction_the_user_changed(laptop: Laptop) -> None:
@@ -1030,35 +1251,25 @@ def test_a_read_only_instruction_folder_stops_first(laptop: Laptop) -> None:
     assert snapshot(laptop.home) == before and not laptop.lines("curl")
 
 
-@pytest.mark.parametrize("old", ["mine\n", None])
+@pytest.mark.parametrize("older", [False, True])
 def test_a_failed_write_of_the_instruction_changes_nothing(
-    laptop: Laptop, old: str | None
+    laptop: Laptop, older: bool
 ) -> None:
-    if old:
-        own_instruction(laptop, old)
-    before = snapshot(laptop.home)
+    if older:
+        assert laptop.sh("--profile", "thinkingcap").returncode == 0
+
+    def outside() -> dict[str, str]:
+        """Without the verified model files, which stay for the next try."""
+        found = snapshot(laptop.home).items()
+        return {p: h for p, h in found if not p.startswith(str(laptop.root))}
+
+    before = outside()
     laptop.stub(
         "mv", 'case "$*" in *qwen4-mac-local.md*) exit 1;; esac\nexec /bin/mv "$@"'
     )
     res = laptop.sh("--profile", "glimmer")
     assert res.returncode == 1 and "[ERROR] Cannot move the new" in res.stderr
-    # Only the verified model files are there, for the next try.
-    after = snapshot(laptop.home)
-    assert {p: h for p, h in after.items() if not p.startswith(str(laptop.root))} == (
-        before
-    )
-
-
-@pytest.mark.parametrize("kind", ["folder", "dead link"])
-def test_an_instruction_that_is_no_file_stops_first(laptop: Laptop, kind: str) -> None:
-    laptop.instruction.parent.mkdir(parents=True)
-    if kind == "folder":
-        laptop.instruction.mkdir()
-    else:
-        laptop.instruction.symlink_to("nowhere")
-    res = laptop.sh("--profile", "glimmer")
-    assert res.returncode == 1 and "Move it away" in res.stderr
-    assert untouched(laptop)
+    assert outside() == before
 
 
 def test_update_profile_keeps_model_and_speed(laptop: Laptop) -> None:
@@ -1147,6 +1358,7 @@ def test_an_absurd_speed_never_lifts_the_cap(laptop: Laptop) -> None:
 
 def test_self_test_asks_for_the_installed_model(laptop: Laptop) -> None:
     assert laptop.sh("--profile", "glimmer").returncode == 0
+    laptop.result("glimmer", stop="memory")  # plays no part here
     res = laptop.sh("--self-test")
     assert res.returncode == 1  # no server runs
     assert "(model: local/glimmer-1.5-int4-q4k)" in res.stdout

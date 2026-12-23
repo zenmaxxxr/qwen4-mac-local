@@ -130,7 +130,7 @@ main() {
 
     if (( measure == 1 )); then
       step "Measure the read speed"
-      python3 -I -B "${here}/speed-check.py" --only "${name}" --yes || die "The speed check stopped (see above). The install is done, with an assumed speed."
+      python3 -I -B "${here}/speed-check.py" --only "${name}" --yes || die "The speed check stopped (see above). The setup is installed with the limits it had. If memory, swap or memory pressure was the reason, the model does not fit beside what is open: close apps and measure again, or install the other one."
       "${setup[@]}" --update-profile || die "The new limits were not written (see above). The setup is installed with the limits it had."
     fi
   fi

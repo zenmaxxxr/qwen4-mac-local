@@ -195,45 +195,62 @@ class Unusable(Exception):
     """Why a result file does not count."""
 
 
-def measured(name: str, path: Path, how: str = "") -> Speed:
-    """The slowest cold read of the largest size in a result file of the speed check."""
+def measured(name: str, root: Path, path: Path, how: str = "") -> Speed:
+    """The slowest cold read of the largest size in a result file of the speed check.
+    A result of this Mac that says the model does not fit refuses the install."""
     unusable = Unusable(f"cannot be read as a result for {name}")
     try:
         if not path.is_file():
             raise unusable
         data = json.loads(path.read_text())
-        if data["schema"] != 1 or data["model"] != name:
-            raise unusable
-        reads = [
-            (int(r["size"][:-1]), number(r["read_tps"])) for r in data["cold_reads"]
-        ]
-        largest = max(size for size, _ in reads)
-        speeds = [speed for size, speed in reads if size == largest]
         mac = (data["chip"], data["memory_gb"])
         peak, stop = data["peak_gib"], data["stop"]
-        if None in speeds or type(peak) not in (int, float):
+        if data["schema"] != 1 or data["model"] != name or stop not in sc.STOP_WORDS:
             raise unusable
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        if type(peak) not in (int, float) or not math.isfinite(peak) or peak <= 0:
+            raise unusable
+        reads = []
+        for r in data["cold_reads"]:
+            size, tps = re.fullmatch(r"([0-9]+)K", r["size"]), r["read_tps"]
+            speed = number(tps) if type(tps) in (int, float) else None
+            if not size or not speed:
+                raise unusable
+            reads.append((int(size[1]), speed))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError):
         raise unusable from None
     if mac != (sc.chip_name(), round(sc.memory_bytes() / sc.GIB)):
         raise Unusable("is from another Mac")
-    if peak > sc.MEMORY_LIMIT_GIB:
-        say(
-            "WARN",
-            f"MEMORY TOO HIGH: the speed check saw {peak:.1f} GiB of engine memory with {name}; the limit is {sc.MEMORY_LIMIT_GIB} GiB.",
+    if stop in sc.NO_FIT or peak > sc.MEMORY_LIMIT_GIB:
+        other = next(n for n in CANDIDATES if n != name)
+        raise sc.Refused(
+            f"{name} did not fit on this Mac beside what was open when the speed check measured it: "
+            f"{sc.NO_FIT.get(stop, sc.NO_FIT['memory'])}. The engine's highest memory was {peak:.1f} GiB. "
+            f"A speed given by hand does not change that. Nothing was changed."
+            f"\n  Close apps and measure it again: {measure_command(name, root)}"
+            f"\n  Or install the other one: {install_command(other, root)}"
         )
     if stop != "none":
-        say("WARN", f"The speed check of {name} stopped early, so look at its block.")
-    if largest != sc.SIZES[-1][0] // 1000:
-        say(
-            "WARN",
-            f"The largest cold read of the speed check was only {largest}K tokens. A longer read can be slower.",
-        )
+        raise Unusable("is from a speed check that stopped early")
+    # The speed of a smaller read would be too good for a long conversation.
+    largest, planned = max((size for size, _ in reads), default=0), sc.SIZES[-1][1]
+    if f"{largest}K" != planned:
+        raise Unusable(f"has no cold read of {planned} tokens")
+    slowest = min(speed for size, speed in reads if size == largest)
     return Speed(
-        min(speeds),
+        slowest,
         "measured",
-        f"{shown(min(speeds))}, measured on this Mac by the speed check ({largest}K cold read{how})",
+        f"{shown(slowest)}, measured on this Mac by the speed check ({planned} cold read{how})",
     )
+
+
+def result_of(
+    name: str, root: Path, path: Path, how: str = ""
+) -> tuple[Speed | None, str]:
+    """(the speed in a result file, "") or (None, why the file is of no use)"""
+    try:
+        return measured(name, root, path, how), ""
+    except Unusable as e:
+        return None, str(e)
 
 
 def remembered(line: str | None) -> Speed | None:
@@ -252,29 +269,32 @@ def read_speed(
     earlier: str | None = None,
 ) -> Speed:
     """The first of: the number given now, the file named now, the found file, what the installed
-    setup was given, the assumption. A named file that is of no use stops; a found one is left out."""
+    setup was given, the assumption. A named file that is of no use stops; a found one is left out.
+    Fit is another question than speed: every result is read, and one that says "did not fit" stops."""
+    path = root / sc.RESULTS[name]
+    found, found_fault = None, ""
+    if os.path.lexists(path):
+        found, found_fault = result_of(name, root, path)
+    named, named_fault = None, ""
+    if speed_file is not None:
+        named, named_fault = result_of(name, root, speed_file, ", --speed-file")
     if given is not None:
         speed = number(given)
         if speed is None:
             raise sc.Refused("--read-speed must be a number of tokens per second.")
         return Speed(speed, "given", f"{shown(speed)}, given with --read-speed")
-    if speed_file is not None:
-        try:
-            return measured(name, speed_file, ", --speed-file")
-        except Unusable as e:
-            raise sc.Refused(
-                f"the file given with --speed-file ({sc.shown(speed_file)}) {e}. Nothing was changed."
-            ) from None
-    path = root / sc.RESULTS[name]
-    if os.path.lexists(path):
-        try:
-            return measured(name, path)
-        except Unusable as e:
-            say(
-                "WARN",
-                f"The speed check's result ({sc.shown(path)}) {e}, so it is not used.",
-            )
-    return remembered(earlier) or assumed(name)
+    if named_fault:
+        raise sc.Refused(
+            f"the file given with --speed-file ({sc.shown(speed_file)}) {named_fault}. Nothing was changed."
+        )
+    if named:
+        return named
+    if found_fault:
+        say(
+            "WARN",
+            f"The speed check's result ({sc.shown(path)}) {found_fault}, so it is not used.",
+        )
+    return found or remembered(earlier) or assumed(name)
 
 
 def silent_minutes(speed: Fraction, point: int) -> int:
@@ -331,13 +351,17 @@ def settings(
     speed_file: Path | None = None,
     earlier: str | None = None,
     by_default: bool = False,
+    self_test: bool = False,
 ) -> dict[str, object]:
     data = KEEP_TASK.read_bytes() if KEEP_TASK.is_file() else b""
     if hashlib.sha256(data).hexdigest() != KEEP_TASK_SHA256:
         raise sc.Refused(
             "addons/keep-task.ts is missing or changed. Get a clean copy of this repo."
         )
-    speed = read_speed(name, root, given, speed_file, earlier)
+    if self_test:  # only asks the installed server; the limits play no part
+        speed = Speed(Fraction(1000), "given", "self-test")
+    else:
+        speed = read_speed(name, root, given, speed_file, earlier)
     point, timeout = check_point(name, root, speed, speed_file, by_default)
     setup, text = sc.SETUPS[name], CANDIDATES[name]
     sampling = setup["sampling"]
@@ -472,6 +496,7 @@ def options() -> argparse.Namespace:
     ap.add_argument(
         "--by-default", action="store_true", help="the user gave no setup name"
     )
+    ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--no-download", action="store_true")
     args = ap.parse_args()
     if args.action != "default" and not (args.name and args.dir):
@@ -494,7 +519,7 @@ def main() -> int:
             )
             found = settings(
                 *(args.name, root, args.read_speed, file),
-                *(args.earlier, args.by_default),
+                *(args.earlier, args.by_default, args.self_test),
             )
             for key, value in found.items():
                 print(f"{key}|{value}")

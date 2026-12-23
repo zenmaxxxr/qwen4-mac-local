@@ -47,9 +47,9 @@ Daily use: `qwen4-splash-start`, then `omp-qwen4`, then `qwen4-splash-stop`.
 - **The engine's settings**, also from `scripts/speed-check.py`, so the installed setup is the one that was measured: 256K context (262,144 tokens), one request at a time, `--max-memory 20G`, on `127.0.0.1` only.
 - **omp 19.8.9** through Bun, when omp is missing or older. A newer omp is kept, with a warning.
 - **omp settings** in `~/.config/qwen4-splash/omp`: thinking level `xhigh` for every role, the local server only, and no request limit in omp. The add-on `keep-task.ts` puts your own messages back in view after omp shortened the conversation.
-- **One instruction** in `~/.omp/agent/model-instructions/qwen4-mac-local.md`. It asks this model to check each requirement before it finishes. omp reads such files from that folder only. It names this model, so other models do not get it. If a file of that name is there with other content, the installer keeps it in `~/.local/state/qwen4-splash/backups`, prints both paths and writes its own. Installing a Qwen4 profile takes the file away only if it is still exactly what the installer wrote; if you changed it, it stays and the installer says so.
+- **One instruction** in `~/.omp/agent/model-instructions/qwen4-mac-local.md`. It asks this model to check each requirement before it finishes. omp reads such files from that folder only. It names this model, so other models do not get it. Installing a Qwen4 profile takes the file away only if it is still exactly what the installer wrote; if you changed it, it stays and the installer says so.
 
-For all other files the [file rules](work-laptop-setup.md#files-and-no-clobber-rules) of the installer hold: a file it did not write is never replaced, and what it replaces is backed up. `--update-profile` works too; it keeps the model.
+The installer never replaces a file that is not its own. If one is in the way (a start or stop script, `omp-qwen4`, a file in `~/.config/qwen4-splash/omp`, or the instruction), it stops before it downloads or writes anything, and lists the files. Move them away or rename them, then run it again; `--dry-run` shows the same list. A link or a folder in such a place counts as not its own, and so does the instruction after you changed it. The installer's own older files are replaced, with a backup of all but the instruction. `--update-profile` works too; it keeps the model.
 
 | Setting | Value |
 |---|---|
@@ -75,14 +75,16 @@ omp shortens ("compacts") a conversation at a set size, the shrink point. After 
 - The timeout is the shortest of 600, 900 and 1,200 s with which the point reaches 180,000. If none does, it is 1,200 s, and the point is what that allows. A lower point means that omp shortens the conversation more often.
 - If the point is below 60,000 even with 1,200 s, the model is too slow on this Mac for this setup. The installer says so and installs nothing.
 
-Where `v` comes from, first match first:
+Where `v` comes from, first match first (if the model fits is another question, see below the list):
 
 1. `--read-speed <n>`, given in this call.
-2. `--speed-file <path>`, a result file of the speed check. It must be readable, for this model and from this Mac; otherwise the installer stops.
+2. `--speed-file <path>`, a result file of the speed check. It must be valid, for this model, from this Mac, and from a speed check that ran to its end with a cold read of the largest size, 110K tokens; otherwise the installer stops.
 3. The result file that the speed check left in its own folder (`speed-<name>.json`). If it cannot be used, for the same reasons, the installer warns and goes on to the next source.
 4. An assumption for this class of Mac: 170 tokens/s for `glimmer`, 700 tokens/s for `thinkingcap`. This is only a start value until the Mac is measured. The output and `local.yml` then say that the limits are an estimate, how long the screen can stay silent, and the command that measures the speed.
 
-From a result file it takes the largest cold read, about 110K tokens, and the slowest one if there are more. It warns when the speed check saw more than 20.5 GiB of engine memory.
+From a result file it takes the cold read of 110K tokens, and the slowest one if there are more. It never uses the speed of a smaller read.
+
+If a result in 2 or 3 is from this Mac and says that the model did not fit, nothing is installed, wherever the speed comes from: the engine took more than 20.5 GiB, swap grew by more than 50 MB, or memory pressure left normal. The message has the reason and the highest memory. Close apps and run the speed check again, or install the other one; it prints both commands. `--read-speed` replaces the speed of a good result, but it does not get past this one.
 
 After the speed check, run the one command again, or `setup-qwen4-local.sh --update-profile`. Both take the measured speed by themselves, with no extra option. `--update-profile` keeps a speed you once gave with `--read-speed` or `--speed-file` only while there is no usable result file in the speed check's folder.
 
@@ -109,7 +111,7 @@ The table has numbers and fixed words only. The logs `check-server.log` and `che
 
 ## Remove it
 
-Stop the server, remove the start script (then the speed check may delete the model files), and delete the rest. The line with `shasum` removes the instruction only if you did not change it; it prints `FAILED` and keeps the file if you did. A file of yours that it replaced is in `~/.local/state/qwen4-splash/backups`.
+Stop the server, remove the start script (then the speed check may delete the model files), and delete the rest. The line with `shasum` removes the instruction only if you did not change it; it prints `FAILED` and keeps the file if you did.
 
 ```bash
 qwen4-splash-stop

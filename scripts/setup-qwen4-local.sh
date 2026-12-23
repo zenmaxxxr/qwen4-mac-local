@@ -91,8 +91,6 @@ STAGE_DIR=""
 TMP_WRITE=""
 SKIPPED_TARGETS=""
 REPLACED_NOTES=""
-LAST_BACKUP=""
-INSTRUCTION_BACKUP=""
 READY_PROBLEMS=""
 BUN_PROBLEM=""
 OMP_PROBLEM=""
@@ -266,7 +264,8 @@ Files: never overwrites a file it did not generate. It does not write your
 ~/.omp, AWS/Bedrock or Claude configs; old copies it generated in ~/.omp move
 to backups. A candidate setup adds one file for its own model only:
 ~/.omp/agent/model-instructions/qwen4-mac-local.md. Changed files are backed up
-first.
+first. When a file of yours is in the way, a candidate setup stops before it
+changes anything; the other profiles leave that file and go on.
 
 Examples:
   ./scripts/setup-qwen4-local.sh --dry-run
@@ -2006,6 +2005,8 @@ portable_model_dir_expr() {
 #   ours, different                     back up, then replace
 #   not ours, symlink, dir, unreadable  skip; proposed copy goes to PENDING_DIR
 #
+# A candidate setup never skips: check_ready stops it before any change.
+#
 # Writes go only to BIN_DIR, QWEN4_OMP_DIR and STATE_DIR, and for a candidate
 # setup to OMP_INSTRUCTION, which has rules of its own (install_instruction).
 # The only other change under ~/.omp is retiring (moving to backups) a file
@@ -2019,13 +2020,6 @@ cleanup() {
   fi
   if [[ -n "${STAGE_DIR}" && -d "${STAGE_DIR}" ]]; then
     rm -rf "${STAGE_DIR}"
-  fi
-  # The new instruction could not be written: the old one is still in place, so
-  # its backup goes again. Only when both are the same.
-  if [[ -n "${INSTRUCTION_BACKUP}" ]] && cmp -s "${INSTRUCTION_BACKUP}" "${OMP_INSTRUCTION}"; then
-    rm -f "${INSTRUCTION_BACKUP}"
-    rmdir "${BACKUP_DIR}" 2>/dev/null || true
-    log_info "${OMP_INSTRUCTION} was not changed, so its backup was removed again."
   fi
 }
 
@@ -2155,7 +2149,6 @@ backup_file() {
   backup="$(mktemp "${BACKUP_DIR}/${base}.bak.$(date +%Y%m%d%H%M%S).XXXXXX")" \
     || die "Cannot create a backup file in ${BACKUP_DIR}; ${target} was not changed."
   cp -p "${target}" "${backup}" || die "Cannot back up ${target}; it was not changed."
-  LAST_BACKUP="${backup}"
   log_info "Backed up ${target} -> ${backup}"
 }
 
@@ -2287,6 +2280,8 @@ install_managed() {
       log_info "Unchanged ${target}"
       ;;
     skip-*)
+      # check_ready looked at it, so it came while this ran.
+      [[ -z "${CANDIDATE}" ]] || die "${target} is now $(skip_reason "${action}"). The install is not complete. Move that file away, then run this again."
       ensure_private_dir "${PENDING_DIR}"
       atomic_write "${staged}" "${PENDING_DIR}/${name}" "${mode}"
       SKIPPED_TARGETS+="${target}|${PENDING_DIR}/${name}"$'\n'
@@ -2356,21 +2351,43 @@ retire_legacy() {
   done < <(legacy_files)
 }
 
-# omp's folder for instructions is the user's. A file there with our name but
-# other content is kept as a backup before ours is written, whoever wrote it.
-# The same content stays as it is.
-install_instruction() {
-  local staged="${STAGE_DIR}/instruction"
-  if [[ ! -e "${OMP_INSTRUCTION}" ]]; then
-    atomic_write "${staged}" "${OMP_INSTRUCTION}" 644
-    log_info "Created ${OMP_INSTRUCTION}"
-  elif ! cmp -s "${staged}" "${OMP_INSTRUCTION}"; then
-    backup_file "${OMP_INSTRUCTION}"
-    INSTRUCTION_BACKUP="${LAST_BACKUP}"
-    atomic_write "${staged}" "${OMP_INSTRUCTION}" 644
-    INSTRUCTION_BACKUP=""
-    log_warn "${OMP_INSTRUCTION} was there with other content. The old file is kept as ${LAST_BACKUP}; the new one is in its place."
+# omp's folder for instructions is the user's, so only a file of ours is ever
+# replaced or removed: a regular file with the content this script would write
+# now, or with the sha256 it recorded when it wrote the file. Never a link.
+is_recorded_instruction() {
+  [[ -f "${INSTRUCTION_RECORD}" && -f "${OMP_INSTRUCTION}" && ! -L "${OMP_INSTRUCTION}" ]] \
+    && shasum -a 256 -c "${INSTRUCTION_RECORD}" >/dev/null 2>&1
+}
+
+# For a candidate setup: create, unchanged, update (an older one of ours) or foreign.
+classify_instruction() {
+  if [[ ! -e "${OMP_INSTRUCTION}" && ! -L "${OMP_INSTRUCTION}" ]]; then
+    printf 'create'
+  elif [[ -L "${OMP_INSTRUCTION}" || ! -f "${OMP_INSTRUCTION}" ]]; then
+    printf 'foreign'
+  elif cmp -s "${STAGE_DIR}/instruction" "${OMP_INSTRUCTION}"; then
+    printf 'unchanged'
+  elif is_recorded_instruction; then
+    printf 'update'
+  else
+    printf 'foreign'
   fi
+}
+
+install_instruction() {
+  local action
+  action="$(classify_instruction)"
+  case "${action}" in
+    create|update)
+      atomic_write "${STAGE_DIR}/instruction" "${OMP_INSTRUCTION}" 644
+      if [[ "${action}" == create ]]; then
+        log_info "Created ${OMP_INSTRUCTION}"
+      else
+        log_info "Updated ${OMP_INSTRUCTION}"
+      fi
+      ;;
+    foreign) die "${OMP_INSTRUCTION} was changed while this ran, so the setup was not written. Move it away or rename it, then run this again." ;;
+  esac
   shasum -a 256 "${OMP_INSTRUCTION}" > "${STAGE_DIR}/instruction.sha256" || die "Cannot read ${OMP_INSTRUCTION}."
   atomic_write "${STAGE_DIR}/instruction.sha256" "${INSTRUCTION_RECORD}" 644
 }
@@ -2381,7 +2398,7 @@ install_instruction() {
 old_instruction() {
   if [[ -n "${CANDIDATE}" || ! -f "${INSTRUCTION_RECORD}" ]] || [[ ! -e "${OMP_INSTRUCTION}" && ! -L "${OMP_INSTRUCTION}" ]]; then
     printf 'absent'
-  elif [[ ! -L "${OMP_INSTRUCTION}" ]] && shasum -a 256 -c "${INSTRUCTION_RECORD}" >/dev/null 2>&1; then
+  elif is_recorded_instruction; then
     printf 'remove'
   else
     printf 'keep'
@@ -2397,7 +2414,6 @@ undo_instruction() {
       fi
       rm -f "${INSTRUCTION_RECORD}"
       log_info "Removed ${OMP_INSTRUCTION} (only a candidate setup uses it)."
-      hint_user_backup "${OMP_INSTRUCTION}"
       ;;
     keep)
       log_warn "Left ${OMP_INSTRUCTION} in place: it was changed after this script wrote it. omp still gives it to the model it names. Remove it yourself if you do not want it."
@@ -2407,11 +2423,11 @@ undo_instruction() {
 
 plan_instruction() {
   if [[ -n "${CANDIDATE}" ]]; then
-    if [[ ! -e "${OMP_INSTRUCTION}" ]]; then
-      printf '  create     %s\n' "${OMP_INSTRUCTION}"
-    elif ! cmp -s "${STAGE_DIR}/instruction" "${OMP_INSTRUCTION}"; then
-      printf '  replace    %s (it has other content; the old file is kept in %s)\n' "${OMP_INSTRUCTION}" "${BACKUP_DIR}"
-    fi
+    case "$(classify_instruction)" in
+      create)  printf '  create     %s\n' "${OMP_INSTRUCTION}" ;;
+      update)  printf '  update     %s (as this script wrote it earlier)\n' "${OMP_INSTRUCTION}" ;;
+      foreign) printf '  STOP       %s (not as this script wrote it; left untouched)\n' "${OMP_INSTRUCTION}" ;;
+    esac
     return 0
   fi
   case "$(old_instruction)" in
@@ -2463,6 +2479,10 @@ print_file_plan() {
         diff -u -L "current ${target}" -L "new ${target}" "${target}" "${staged}" | redact_stream | sed 's/^/      /' || true
         ;;
       skip-*)
+        if [[ -n "${CANDIDATE}" ]]; then
+          printf '  STOP       %s (%s; left untouched)\n' "${target}" "$(skip_reason "${action}")"
+          continue
+        fi
         printf '  skip       %s (%s; left untouched, proposed copy -> %s)\n' \
           "${target}" "$(skip_reason "${action}")" "${PENDING_DIR}/${name}"
         ;;
@@ -3373,7 +3393,7 @@ load_candidate() {
   local name="$1" args values key val
   args=(settings "${name}" --dir "${MODEL_DIR}")
   if (( SELF_TEST == 1 )); then
-    args+=(--read-speed 1000)  # a self-test only asks the server; the limits play no part
+    args+=(--self-test)
   elif [[ -n "${READ_SPEED}" ]]; then
     args+=("--read-speed=${READ_SPEED}")
   fi
@@ -3621,8 +3641,19 @@ check_running_server() {
 
 # Everything that would stop the install, looked at before it changes anything.
 check_ready() {
+  local name target mode action
   check_running_server
   [[ -n "${CANDIDATE}" ]] || return 0
+  # A setup with a file of someone else in it is not the setup that was measured.
+  while IFS='|' read -r name target mode; do
+    action="$(classify_target "${target}" "${STAGE_DIR}/${name}" "${mode}")"
+    if [[ "${action}" == skip-* ]]; then
+      add_problem "${target} is $(skip_reason "${action}"). Move it away or rename it, then run this again. After that you can compare the two by hand."
+    fi
+  done < <(managed_files)
+  if [[ "$(classify_instruction)" == foreign ]]; then
+    add_problem "${OMP_INSTRUCTION} is there, and it is not a file as this script wrote it. Move it away or rename it, then run this again."
+  fi
   if ! command -v splash >/dev/null 2>&1; then
     if (( OFFLINE == 1 )); then
       add_problem "Splash is not installed, and --offline cannot install it. Run once with network: brew install ${SPLASH_FORMULA}"
@@ -3636,9 +3667,6 @@ check_ready() {
   fi
   if [[ -n "${OMP_PROBLEM}" ]]; then
     add_problem "${OMP_PROBLEM}"
-  fi
-  if [[ -e "${OMP_INSTRUCTION}" || -L "${OMP_INSTRUCTION}" ]] && [[ ! -f "${OMP_INSTRUCTION}" || ! -r "${OMP_INSTRUCTION}" ]]; then
-    add_problem "${OMP_INSTRUCTION} is not a file that can be read, so it cannot be backed up. Move it away."
   fi
   # Its reasons are printed as [ERROR] lines.
   if ! CANDIDATE_FILES="$(plan_candidate_files)"; then
@@ -4240,8 +4268,8 @@ main() {
     check_tls_env
   fi
   check_install_dirs
-  check_ready
   stage_files
+  check_ready
 
   if (( DRY_RUN == 1 )); then
     print_dry_run_plan

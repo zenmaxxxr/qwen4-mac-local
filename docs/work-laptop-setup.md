@@ -173,7 +173,7 @@ What happens to each target:
 | Missing | Create it. |
 | Our file, same content | Leave it. |
 | Our file, other content | Back it up, then replace it in one atomic step. |
-| Not our file, a symlink, a folder or unreadable | Leave it untouched. Put the new copy in `pending/` and print a `diff -u` command. |
+| Not our file, a symlink, a folder or unreadable | Leave it untouched. Put the new copy in `pending/` and print a `diff -u` command. A candidate setup stops instead, before any change. |
 
 - The omp extension and overlay are loaded only by `omp-qwen4` (`--extension` and `--config`). Other omp providers named `local` keep working in plain `omp`.
 - An earlier version of this script wrote `~/.omp/agent/extensions/local-splash.ts` and `~/.omp/agent/local.yml`. When those copies have the marker line, the installer moves them to `backups/`. A file without the marker stays where it is.
@@ -220,7 +220,7 @@ It streams expert rows through the file cache instead of holding them in Metal: 
 
 ### glimmer and thinkingcap (candidate setups)
 
-Two other models, each with its own download, for a 36 GB Mac with other apps open. `auto` never picks them. They are the only profiles that write a file in `~/.omp`: `~/.omp/agent/model-instructions/qwen4-mac-local.md`, one instruction for that model only. A file of that name with other content is kept in `backups/` first. Installing another profile removes it, unless you changed it. See [candidate-setup.md](candidate-setup.md).
+Two other models, each with its own download, for a 36 GB Mac with other apps open. `auto` never picks them. They are the only profiles that write a file in `~/.omp`: `~/.omp/agent/model-instructions/qwen4-mac-local.md`, one instruction for that model only. Installing another profile removes it, unless you changed it. Unlike the other profiles they stop, before they change anything, when a file that is not the installer's own is in the way. See [candidate-setup.md](candidate-setup.md).
 
 ### Your own profile JSON
 

@@ -530,10 +530,24 @@ def test_a_run_cut_short_keeps_the_old_result(tmp_path: Path) -> None:
     path = tmp_path / "speed-glimmer.json"
     before = path.read_text()
     assert json.loads(before)["cold_reads"] == [{"size": "7K", "read_tps": 700.0}]
-    sc.save_result(tmp_path, facts, {**row, "stop": "interrupted"})
+    sc.save_result(tmp_path, facts, {**row, "stop_word": "interrupted"})
+    sc.save_result(tmp_path, facts, {**row, "stop_word": "other"})
     warm = {"label": "7K", "cold": {**cold, "cached": 6000}}
     sc.save_result(tmp_path, facts, {**row, "sizes": [warm]})
     assert path.read_text() == before
+    # That it does not fit counts, also before the first read.
+    sc.save_result(tmp_path, facts, {**row, "stop_word": "memory", "sizes": []})
+    data = json.loads(path.read_text())
+    assert (data["stop"], data["cold_reads"]) == ("memory", [])
+    before = path.read_text()
+    sc.save_result(tmp_path, facts, {**row, "stop_word": "other"})
+    assert path.read_text() == before
+    row["sizes"] = [{"label": "110K", "cold": cold}]
+    sc.save_result(tmp_path, facts, row)
+    assert json.loads(path.read_text())["stop"] == "none"
+    path.unlink()
+    sc.save_result(tmp_path, facts, {**row, "stop_word": "interrupted"})
+    assert not path.exists()
 
 
 def test_block_format_is_stable() -> None:
@@ -865,6 +879,14 @@ STOPS = {
 }
 
 
+def saved_stop(mac: Mac, name: str) -> str | None:
+    """The word in the result file, always one that the installer knows."""
+    path = mac.root / f"speed-{name}.json"
+    word = json.loads(path.read_text())["stop"] if path.exists() else None
+    assert word is None or word in load_script().STOP_WORDS
+    return word
+
+
 @pytest.mark.parametrize("case", STOPS)
 def test_a_stop_unloads_and_keeps_the_numbers(mac: Mac, case: str) -> None:
     cfg, text, sizes = STOPS[case]
@@ -874,6 +896,8 @@ def test_a_stop_unloads_and_keeps_the_numbers(mac: Mac, case: str) -> None:
     assert res.returncode == 1 and rows[1]["stop"].startswith(text), res.stderr
     assert len([r for r in rows if "size" in r]) == sizes
     assert not [r for r in rows if "table_cache" in r]
+    word = {"swap": "swap", "pressure": "pressure", "no load": None}.get(case, "other")
+    assert saved_stop(mac, "thinkingcap") == word
     if case != "no load":
         mac.assert_unloaded()
 
@@ -895,6 +919,7 @@ def test_too_much_engine_memory(mac: Mac) -> None:
     res = mac.run("--yes", "--only", "glimmer")
     row = fields(res.stdout)[1]
     assert row["stop"].endswith("GiB_is_over_20.5_GiB") and float(row["peak_gib"]) >= 21
+    assert saved_stop(mac, "glimmer") == "memory"
     assert not mac.root.joinpath("run").exists()
 
 
@@ -904,6 +929,7 @@ def test_engine_memory_that_cannot_be_read(mac: Mac) -> None:
     mac.script.write_text(text.replace("\n\nif __name__ ==", fake))
     row = fields(mac.run("--yes", "--only", "glimmer").stdout)[1]
     assert row["stop"] == "cannot_read_the_engine's_memory"
+    assert saved_stop(mac, "glimmer") is None  # no read, and no word on its size
     assert len(mac.lines("loads")) == 1 and not (mac.root / "run").exists()
 
 
