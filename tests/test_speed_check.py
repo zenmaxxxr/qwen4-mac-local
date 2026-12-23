@@ -155,6 +155,8 @@ if mode.isdigit():
 if mode == "wrong":
     data = b"x" * len(data)
 have = out.stat().st_size if out.exists() else 0
+if mode == "no_ranges" and have:
+    sys.exit(33)
 end = len(data) // 2 if mode in ("cut", "hold") else len(data)
 with open(out, "ab") as f:
     f.write(data[have:end])
@@ -226,6 +228,7 @@ class Mac:
             pressure="1",
             macos="26.4.1",
             power="Now drawing from 'AC Power'",
+            pmset=" standby              1\n lowpowermode         0\n",
             df=f"/dev/{HOST} 971350180 300000000 200000000 61% /Volumes/{PRODUCT}",
             vm_stat=VM_STAT.format(anonymous=300000),
             ps=f"  501 /Applications/{PRODUCT}.app/{PRODUCT} --user {USER}\n  502 /bin/zsh -c echo splash serve",
@@ -243,7 +246,9 @@ class Mac:
             "sysctl": f'case "$*" in *brand_string*) cat "{s}/chip";; *memsize*) cat "{s}/memsize";; *) cat "{s}/swap"; echo; cat "{s}/pressure"; echo;; esac',
             "vm_stat": f'cat "{s}/vm_stat"',
             "sw_vers": f'cat "{s}/macos"',
-            "pmset": f'cat "{s}/power"; {noise}',
+            "pmset": f'case "$*" in "-g batt") cat "{s}/power";; *) cat "{s}/pmset";; esac; {noise}',
+            # As the real one: it runs until the process after -w has ended.
+            "caffeinate": f'echo "$$ $PPID $*" >> "{s}/caffeinate"; while kill -0 "$3" 2>/dev/null; do sleep 0.1; done',
             "df": f'echo "Filesystem 1024-blocks Used Available Capacity Mounted on"; cat "{s}/df"',
             "ps": f'case "$*" in *command=*) cat "{s}/ps";; *) [ -e "{s}/ps_blind" ] || exec /bin/ps "$@";; esac',
             "splash": f'case "$*" in --version) cat "{s}/version"; {noise};; "serve --help") cat "{s}/help";; *) {py} "{s}/engine.py" "{s}" "$@";; esac',
@@ -268,7 +273,8 @@ class Mac:
         rows = []
         for row in load_script().FILES.split():
             f = row.split("|")
-            data = (f[4] * 40).encode()
+            kinds = {".gguf": b"GGUF", ".safetensors": b"\x08" + bytes(7) + b"{"}
+            data = kinds.get(Path(f[4]).suffix, b"") + (f[4] * 40).encode()
             (
                 self.state / "hub" / f"{f[2]}/resolve/{f[3]}/{f[4]}".replace("/", "_")
             ).write_bytes(data)
@@ -706,6 +712,16 @@ PREFLIGHT = {
         (),
         "not on mains power",
     ),
+    "low power mode": (
+        {"pmset": " standby              1\n lowpowermode         1\n"},
+        (),
+        "Low Power Mode is on",
+    ),
+    "low power mode, its other name": (
+        {"pmset": " standby              1\n powermode            1\n"},
+        (),
+        "Low Power Mode is on",
+    ),
     "splash serve": (
         {"ps": "  77 /opt/homebrew/bin/splash serve --model x"},
         (),
@@ -761,6 +777,7 @@ def test_a_port_in_use(mac: Mac, which: str) -> None:
     "flag,files",
     [
         ("--skip-power-check", {"power": "Battery"}),
+        ("--skip-power-check", {"pmset": " lowpowermode         1\n"}),
         ("--other-version", {"version": "Splash 1.9.4"}),
     ],
 )
@@ -829,6 +846,67 @@ def test_download_goes_on_where_it_stopped(mac: Mac) -> None:
     n = len(mac.lines("curl"))
     mac.run("--yes", "--only", "thinkingcap")  # all there: nothing is downloaded again
     assert len(mac.lines("curl")) == n
+
+
+PAGE = b"<!DOCTYPE html><html>This page is blocked</html>"
+
+
+@pytest.mark.parametrize("kind", [".gguf", ".safetensors"])
+def test_a_page_in_place_of_a_model_file_starts_over(mac: Mac, kind: str) -> None:
+    mac.engine(act={"warm-up-1": "http500"})
+    mac.run("--yes", "--only", "thinkingcap")
+    path = next(p for p in mac.root.rglob(f"*{kind}") if p.is_symlink()).resolve()
+    data = path.read_bytes()
+    path.unlink()
+    part = path.with_name(path.name + ".part")
+    # As long as the file, so only its start tells that nothing of it is there.
+    part.write_bytes(PAGE.ljust(len(data)))
+    n = len(mac.lines("curl"))
+    res = mac.run("--only", "thinkingcap")
+    assert "Add --yes" in res.stderr and part.exists()  # it asks before it deletes
+    res = mac.run("--yes", "--only", "thinkingcap")
+    assert res.stderr.count("is not a model file, so it starts over") == 1
+    assert len(mac.lines("curl")) == n + 1
+    assert path.read_bytes() == data and not part.exists()
+
+
+@pytest.mark.parametrize("pmset", [" powermode            0\n", " powermode            2\n", ""])
+def test_other_power_modes_are_not_low_power(monkeypatch, pmset: str) -> None:
+    sc = load_script()
+    monkeypatch.setattr(sc, "run", lambda *a, **k: pmset)
+    assert not sc.low_power_mode()
+
+
+@pytest.mark.parametrize("data", [b"", b"<", b"<html>ab"])
+def test_a_part_that_is_too_short_to_tell_is_kept(tmp_path: Path, data: bytes) -> None:
+    sc = load_script()
+    part = tmp_path / "x.gguf.part"
+    part.write_bytes(data)
+    assert not sc.not_a_model(part, {"dest": "model/x.gguf"})
+    assert not sc.not_a_model(tmp_path / "none.part", {"dest": "model/x.gguf"})
+    part.write_bytes(b"<!DOCTYPE html>")
+    assert sc.not_a_model(part, {"dest": "model/x.gguf"})
+    assert sc.not_a_model(part, {"dest": "draft/model.safetensors"})
+    assert not sc.not_a_model(part, {"dest": "draft/config.json"})
+
+
+def test_a_network_that_cannot_continue_starts_the_file_over(mac: Mac) -> None:
+    mac.set(curl_mode="cut")
+    mac.run("--yes", "--only", "thinkingcap")
+    assert next(mac.root.rglob("*.part")).stat().st_size > 0
+    mac.set(curl_mode="no_ranges")
+    mac.engine(act={"warm-up-1": "http500"})
+    res = mac.run("--yes", "--only", "thinkingcap")
+    assert res.stderr.count("so this file starts over") == 1
+    assert len(mac.lines("curl")) == 1 + 1 + 4  # cut, refused, then all four files
+    assert mac.lines("loads") and not list(mac.root.rglob("*.part"))
+
+
+def test_a_second_no_to_a_download_stops(mac: Mac) -> None:
+    mac.set(curl_mode="33")
+    res = mac.run("--yes")
+    assert res.returncode == 1 and len(mac.lines("curl")) == 2
+    assert len(stops(res)) == 1 and "curl error 33" in stops(res)[0]
 
 
 @pytest.mark.parametrize(
@@ -966,8 +1044,66 @@ def test_checks_before_a_later_load(mac: Mac, case: str) -> None:
     mac.engine(act={"110K": files}, act_load=0, ane=["split"])
     rows = fields(mac.run("--yes").stdout)
     stop = [r["stop"] for r in rows if "model" in r]
-    assert stop[0] == "none" and stop[1].startswith(text)
+    # Without mains power the model that is being read stops too.
+    first = "not_on_mains_power_any_more" if case == "battery" else "none"
+    assert stop[0] == first and stop[1].startswith(text)
     assert len(mac.lines("loads")) == 1
+
+
+@pytest.mark.parametrize("flags", [(), ("--skip-power-check",)])
+def test_power_is_checked_after_each_timed_read(mac: Mac, flags: tuple) -> None:
+    mac.engine(act={"55K": {"power": "Now drawing from 'Battery Power'"}})
+    rows = fields(mac.run("--yes", "--only", "glimmer", *flags).stdout)
+    labels = [r["label"] for r in mac.lines("requests")]
+    if flags:
+        assert rows[1]["stop"] == "none" and labels.count("110K") == 2
+        return
+    assert rows[1]["stop"] == "not_on_mains_power_any_more"
+    assert labels == ["warm-up-1", "7K", "7K", "55K"]
+    assert saved_stop(mac, "glimmer") == "other"
+    mac.assert_unloaded()
+
+
+@pytest.mark.parametrize("load,word", [(1, "none"), (2, "swap")])
+def test_no_fit_in_the_table_cache_run_reaches_the_file(
+    mac: Mac, load: int, word: str
+) -> None:
+    """Load 1 runs with off, load 2 with on, as the setup does."""
+    mac.engine(act={"table": "swap"}, act_load=load)
+    rows = fields(mac.run("--yes", "--only", "thinkingcap").stdout)
+    tables = [r["stop"] for r in rows if "table_cache" in r]
+    assert rows[1]["stop"] == "none" and len(tables) == load
+    assert tables[-1].startswith("swap_grew")
+    assert saved_stop(mac, "thinkingcap") == word
+    data = json.loads((mac.root / "speed-thinkingcap.json").read_text())
+    assert len(data["cold_reads"]) == 3
+
+
+def test_the_mac_stays_awake_during_a_run(mac: Mac) -> None:
+    log = mac.state / "caffeinate"
+    assert mac.run("--dry-run").returncode == 0 and not log.exists()
+    mac.engine(act={"7K": "hold"})
+    p = mac.start("--yes", "--only", "thinkingcap")
+    mac.wait_for("holding")
+    pid, parent, *args = log.read_text().split()
+    assert args == ["-i", "-w", parent] and alive(int(pid))
+    (mac.state / "release").touch()
+    _, err = p.communicate(timeout=60)
+    assert p.returncode == 0, err
+    assert not alive(int(pid)) and len(log.read_text().splitlines()) == 1
+    assert mac.run("--remove").returncode == 0
+    assert len(log.read_text().splitlines()) == 1
+
+
+@pytest.mark.parametrize("tool", [None, "/nowhere/caffeinate", "/usr/bin/true"])
+def test_a_run_goes_on_without_caffeinate(monkeypatch, tool: str | None) -> None:
+    sc = load_script()
+    monkeypatch.setattr(sc, "find", lambda name: tool)
+    done = []
+    with sc.awake():
+        time.sleep(0.2)  # the third one ends by itself meanwhile
+        done.append(1)
+    assert done == [1]
 
 
 @pytest.mark.parametrize("case", ["new calibration", "table cache"])

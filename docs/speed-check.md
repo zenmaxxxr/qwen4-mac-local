@@ -10,7 +10,7 @@
 
 20.27 GiB of `thinkingcap` is its n-gram table, a file of its own. The model that `setup-qwen4-local.sh` installs has no such file to share, so it must be downloaded.
 
-You need Splash 1.9.1, 21 GiB of free memory, and free disk for the download plus 16 GiB. Plug the Mac in and close big apps.
+You need Splash 1.9.1, 21 GiB of free memory, and free disk for the download plus 16 GiB. Plug the Mac in, turn Low Power Mode off and close big apps.
 
 The short way, with the small download:
 
@@ -33,14 +33,16 @@ The [candidate setup](candidate-setup.md) uses this same folder, so nothing is d
 ## What it does
 
 1. Checks the Mac. A problem is one line, and nothing is changed.
-2. Shows the download size and the free disk, and asks. The files go to `~/.cache/qwen4-speed-check`, from pinned revisions, with a sha256 check. A download that stopped goes on when you run the command again. It uses your shell's proxy and CA settings and never weakens the TLS check.
+2. Shows the download size and the free disk, and asks. The files go to `~/.cache/qwen4-speed-check`, from pinned revisions, with a sha256 check. A download that stopped goes on when you run the command again. A file starts over, with one line that says so, if the network cannot continue a download or sent a web page in place of a model file. It uses your shell's proxy and CA settings and never weakens the TLS check.
 3. Loads one model at a time on `127.0.0.1:18396`, with a 20 GiB cap. After a warm-up that is not timed, it reads made-up text of about 7K, 55K and 110K tokens, twice each.
 4. If the engine reports the Neural Engine part of `glimmer` as `refused`, `no_gain` or `unavailable` after the warm-up, loads it once more with a new calibration.
 5. Reads the 55K text two more times with `thinkingcap`, each from a fresh load, with `--ple-file-cache off` and then `on`.
 6. Prints the block of a model as soon as it is done. If something stops, the block has the numbers up to there.
-7. Writes the cold reading speeds of the model to `speed-<name>.json` in its folder. The candidate setup works out its limits from it. The file has numbers and fixed words only; one word says how the run ended: `none` (no stop), `memory`, `swap`, `pressure` or `other`. A run that did not get to the end replaces no older result, unless it showed that the model does not fit (`memory`, `swap` or `pressure`). Ctrl-C writes nothing.
+7. Writes the cold reading speeds of the model to `speed-<name>.json` in its folder. The candidate setup works out its limits from it. The file has numbers and fixed words only; one word says how the run ended: `none` (no stop), `memory`, `swap`, `pressure` or `other`. A run that did not get to the end replaces no older result, unless it showed that the model does not fit (`memory`, `swap` or `pressure`). The `on` load of step 5 counts for that too. Ctrl-C writes nothing.
 
-A model is stopped when swap grows by more than 50 MB, memory pressure leaves normal, or the engine takes more than 20.5 GiB or its memory cannot be read. It is not loaded again after that. Ctrl-C stops and unloads; a second Ctrl-C does it faster.
+A model is stopped when swap grows by more than 50 MB, memory pressure leaves normal, or the engine takes more than 20.5 GiB or its memory cannot be read. It is also stopped when the Mac is not on mains power after a timed read. It is not loaded again after that. Ctrl-C stops and unloads; a second Ctrl-C does it faster.
+
+During a run macOS's own `caffeinate` keeps the Mac from going to sleep by itself. Leave the lid open.
 
 It needs no admin rights, changes no settings and does not touch an existing install. Nothing is uploaded. Outside its folder, macOS keeps two small things of the engine: compiled Neural Engine programs and their calibration, in the system's cache folder for your user.
 
@@ -77,6 +79,6 @@ The block has no names, paths or addresses.
 | `--only qwen4` | Only that one, with no download |
 | `--yes` | Download without the question |
 | `--dir`, `--port` | Another folder or port |
-| `--skip-power-check` | For a desktop Mac |
+| `--skip-power-check` | For a desktop Mac: no check for mains power or Low Power Mode |
 | `--other-version` | Measure with another Splash version |
 | `--keep-log` | Keep the engine's log. It holds local paths, so do not share it |

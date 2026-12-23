@@ -326,6 +326,35 @@ def on_power() -> bool:
     return "'AC Power'" in run("pmset", "-g", "batt")
 
 
+def low_power_mode() -> bool:
+    """pmset names the setting lowpowermode, or powermode on Macs that also have a high power mode."""
+    return re.search(r"^\s*(low)?powermode\s+1\b", run("pmset", "-g"), re.M) is not None
+
+
+@contextmanager
+def awake():
+    """The Mac does not go to sleep by itself meanwhile. Without the tool it goes on as before."""
+    exe, p = find("caffeinate"), None
+    try:
+        if exe:
+            try:
+                with SIGNALS.hold():  # -w: it also ends when this script is killed
+                    p = subprocess.Popen(
+                        [exe, "-i", "-w", str(os.getpid())],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        start_new_session=True,
+                    )
+            except OSError:
+                pass
+        yield
+    finally:
+        if p:  # our own child: kill() sends nothing once it has ended
+            p.kill()
+            p.wait()
+
+
 def processes() -> dict[int, tuple[int, str]]:
     """pid -> (parent, start time). Empty means that ps failed, never that nothing runs."""
     out = {}
@@ -529,12 +558,28 @@ def size_of(path: Path) -> int:
         return 0
 
 
+def not_a_model(part: Path, row: dict) -> bool:
+    """The start of a part is not that of its kind of file, such as the page of a web filter."""
+    try:
+        with open(part, "rb") as f:
+            head = f.read(9)
+    except OSError:
+        return False
+    if len(head) < 9:  # too short to tell; an empty part is only a download that has not begun
+        return False
+    if row["dest"].endswith(".gguf"):
+        return head[:4] != b"GGUF"
+    return row["dest"].endswith(".safetensors") and head[8:] != b"{"
+
+
 def missing_bytes(root: Path, rows: list[dict]) -> int:
     left = 0
     for r in rows:
         path = blob_of(root, r)
         if size_of(path) != r["size"]:
-            left += max(0, r["size"] - size_of(part_of(path)))
+            part = part_of(path)
+            have = 0 if not_a_model(part, r) else size_of(part)
+            left += max(0, r["size"] - have)
     return left
 
 
@@ -549,11 +594,13 @@ def sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+NO_RANGES = 33  # curl: the server or a proxy cannot send the rest of a file
 TLS_ERRORS = {35, 51, 53, 54, 58, 59, 60, 64, 66, 77, 80, 82, 83, 90, 91, 98}
 
 
-def fetch(row: dict, part: Path) -> None:
-    """One curl run. curl's own text is not shown; it can hold host names."""
+def fetch(row: dict, part: Path, again: bool = False) -> None:
+    """One curl run, and one more from the start if the file cannot be continued.
+    curl's own text is not shown; it can hold host names."""
     curl = find("curl")
     if not curl:
         raise Refused("curl was not found.")
@@ -594,6 +641,10 @@ def fetch(row: dict, part: Path) -> None:
             p.wait()
         if show:
             print(file=sys.stderr)
+    if p.returncode == NO_RANGES and not again:
+        part.unlink(missing_ok=True)
+        say("This network cannot continue a download, so this file starts over.")
+        return fetch(row, part, again=True)
     if p.returncode in TLS_ERRORS:
         raise Refused(
             f"the secure connection to huggingface.co failed (curl error {p.returncode}). "
@@ -625,6 +676,9 @@ def download(root: Path, rows: list[dict]) -> None:
             path.unlink()
         if size_of(part) > r["size"]:
             part.unlink()
+        if not_a_model(part, r):
+            part.unlink()
+            say(f"{name}: what was downloaded is not a model file, so it starts over.")
         if size_of(part) < r["size"]:
             say(f"Downloading {name} ({r['size'] / GIB:.2f} GiB)")
             fetch(r, part)
@@ -748,6 +802,10 @@ def preflight(args: argparse.Namespace, root: Path, rows: list[dict]) -> dict:
     if not args.skip_power_check and not on_power():
         bad.append(
             "not on mains power. Plug the Mac in (on a desktop Mac: --skip-power-check)."
+        )
+    if not args.skip_power_check and low_power_mode():
+        bad.append(
+            "Low Power Mode is on. Turn it off in System Settings, Battery (or: --skip-power-check)."
         )
 
     port, facts["models"] = installed()
@@ -1249,7 +1307,13 @@ def from_cache(result: dict) -> bool:
     return not_cold(result) and result["cached"] > CACHED_SHARE * result["prompt"]
 
 
-def series(engine: Engine, row: dict) -> None:
+def look_after_read(engine: Engine, row: dict, args: argparse.Namespace) -> None:
+    look(engine, row)  # the split can also stop during a run
+    if not args.skip_power_check and not on_power():
+        raise Stopped("not on mains power any more")
+
+
+def series(engine: Engine, row: dict, args: argparse.Namespace) -> None:
     """The three sizes, after warm_up. Every number goes into row as soon as it is there."""
     greedy = {**engine.setup["sampling"], "temperature": 0}
     sampled = {**engine.setup["sampling"], "seed": 1}
@@ -1265,7 +1329,7 @@ def series(engine: Engine, row: dict) -> None:
             REQUEST_LIMIT_S,
             lambda r: size.update(cold=r),
         )
-        look(engine, row)  # the split can also stop during a run
+        look_after_read(engine, row, args)
         if not_cold(size["cold"]):
             say(f"{row['name']}: {label} was not a cold read, so it does not count")
             continue
@@ -1274,7 +1338,7 @@ def series(engine: Engine, row: dict) -> None:
             REQUEST_LIMIT_S,
             lambda r: size.update(again=r),
         )
-        look(engine, row)
+        look_after_read(engine, row, args)
 
 
 def recalibrated(row: dict, args: argparse.Namespace, root: Path, facts: dict) -> bool:
@@ -1285,7 +1349,7 @@ def recalibrated(row: dict, args: argparse.Namespace, root: Path, facts: dict) -
         with loaded(row, args, root, facts, RECALIBRATE) as engine:
             row["ratio"] = warm_up(engine, row, facts)
             started = True
-            series(engine, row)
+            series(engine, row, args)
             if row["neural"].startswith("on"):
                 row["recalibrated"] = "helped"
             elif row["neural"] in NEURAL_OFF:
@@ -1311,11 +1375,11 @@ def measure(row: dict, args: argparse.Namespace, root: Path, facts: dict) -> Non
                 try_again = flag_exists(RECALIBRATE)
                 row["recalibrated"] = "no" if try_again else "no_flag"
             if not try_again:
-                series(engine, row)
+                series(engine, row, args)
         if try_again and not recalibrated(row, args, root, facts):
             with loaded(row, args, root, facts) as engine:
                 row["ratio"] = warm_up(engine, row, facts)
-                series(engine, row)
+                series(engine, row, args)
     except Stopped as e:
         row["stop"], row["stop_word"] = str(e), e.word
         say(f"{name}: stopped, {e}")
@@ -1341,9 +1405,9 @@ def table_cache(
                 REQUEST_LIMIT_S,
                 lambda r: row.update(cold=r),
             )
-            look(engine, row)
+            look_after_read(engine, row, args)
     except Stopped as e:
-        row["stop"] = str(e)
+        row["stop"], row["stop_word"] = str(e), e.word
         say(f"thinkingcap: stopped, {e}")
         return isinstance(e, Ended)
     except Interrupted:
@@ -1403,7 +1467,14 @@ def measure_all(
         if name == "thinkingcap" and row["stop"] == "none" and flag_exists(TABLE_CACHE):
             for value in ("off", "on"):  # off first: it leaves less in the file cache
                 row["tables"].append(new_row(name, value=value))
-                again = table_cache(row["tables"][-1], row["ratio"], args, root, facts)
+                table = row["tables"][-1]
+                again = table_cache(table, row["ratio"], args, root, facts)
+                # The setup runs with "on": that it does not fit then must reach the installer.
+                if value == "on" and table["stop_word"] in NO_FIT:
+                    old, new = row["peak"], table.get("peak", {})
+                    peak = {k: max(v, new.get(k, 0)) for k, v in old.items()}
+                    word = table["stop_word"]
+                    save_result(root, facts, {**row, "stop_word": word, "peak": peak})
                 if SIGNALS.raised:
                     raise Interrupted
                 if not again:
@@ -1630,7 +1701,7 @@ def main() -> int:
             return 0
         confirm(args, facts)
         make_folder(root)
-        with locked(root):
+        with locked(root), awake():
             download(root, rows)
             say(
                 "Measuring. On a laptop this can take 30 minutes or more. Leave the Mac alone and the lid open. Ctrl-C stops it."

@@ -469,7 +469,7 @@ def fetch(root: Path, name: str, rows: list[dict]) -> None:
     made = [p for p in root.parents if not p.exists()]  # the nearest first
     try:
         sc.make_folder(root)
-        with sc.locked(root):
+        with sc.locked(root), sc.awake():
             sc.download(root, rows)
     except BaseException:
         kept = (p for p in (root / "files").rglob("*") if not p.is_symlink())
