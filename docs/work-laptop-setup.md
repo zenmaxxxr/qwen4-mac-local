@@ -173,7 +173,7 @@ What happens to each target:
 | Missing | Create it. |
 | Our file, same content | Leave it. |
 | Our file, other content | Back it up, then replace it in one atomic step. |
-| Not our file, a symlink, a folder or unreadable | Leave it untouched. Put the new copy in `pending/` and print a `diff -u` command. |
+| Not our file, a symlink, a folder or unreadable | Leave it untouched. Put the new copy in `pending/` and print a `diff -u` command. A candidate setup stops instead, before any change. |
 
 - The omp extension and overlay are loaded only by `omp-qwen4` (`--extension` and `--config`). Other omp providers named `local` keep working in plain `omp`.
 - An earlier version of this script wrote `~/.omp/agent/extensions/local-splash.ts` and `~/.omp/agent/local.yml`. When those copies have the marker line, the installer moves them to `backups/`. A file without the marker stays where it is.
@@ -217,6 +217,10 @@ The default below 46 GB of RAM, for a 36 GB Mac that runs Chrome, Slack, Zoom an
 ```
 
 It streams expert rows through the file cache instead of holding them in Metal: `--expert-memory auto --expert-file-cache on --max-memory 20G --decode-gap 5000`, concurrency `4`, and `--verify-rows auto` (Splash's streamed-expert cycle cost line then optimizes the draft verify width; see `verify_rows_note` in the profile). Measured on a 48 GB Mac with --max-memory 20G: 18.59-19.27 GiB used, 12/12 at 230K; on a 36 GB Mac that leaves ~16.7 GiB for macOS and all apps (calculated, not tested on a 36 GB Mac). The measured 18.59-19.27 GiB figures are at 64K context; the profile's own estimate at 230K context is 20.14 GiB, just over the 20 GiB floor. This retires the 3-bit `oQ3h-mtp` fallback. Do NOT pass a fixed `--expert-memory 15G` with `--max-memory 20G`: it needs 20.214 GiB, over the 20G floor.
+
+### glimmer and thinkingcap (candidate setups)
+
+Two other models, each with its own download, for a 36 GB Mac with other apps open. `auto` never picks them. They are the only profiles that write a file in `~/.omp`: `~/.omp/agent/model-instructions/qwen4-mac-local.md`, one instruction for that model only. Installing another profile removes it, unless you changed it. Unlike the other profiles they stop, before they change anything, when a file that is not the installer's own is in the way. See [candidate-setup.md](candidate-setup.md).
 
 ### Your own profile JSON
 
