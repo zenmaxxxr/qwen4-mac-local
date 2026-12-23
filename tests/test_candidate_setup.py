@@ -433,6 +433,105 @@ def test_omp_gets_both_extensions_in_order(whole) -> None:
     assert argv[argv.index("--thinking") + 1] == "xhigh" and "--offline" in argv
 
 
+# omp's window adds these to the request, "omp -p" does not. Both must send the same.
+WINDOW = {
+    "personality": "none",
+    "tools.intentTracing": "false",
+    "tui.renderMermaid": "false",
+    "tui.renderSvg": "false",
+    "tui.renderEmbeds": "false",
+    "tui.reactions": "false",
+    "tui.autoGraph": '"off"',
+}
+
+
+def settings_of(overlay: str) -> list[tuple[str, str]]:
+    """The settings of the first two levels, as omp names them."""
+    found, group = [], ""
+    for line in overlay.splitlines():
+        if m := re.fullmatch(r"(  )?([A-Za-z]\w*):(?: (.*))?", line):
+            if not m[1]:
+                group = m[2]
+            found.append((f"{group}.{m[2]}" if m[1] else m[2], m[3] or ""))
+    return found
+
+
+@pytest.mark.parametrize("key", WINDOW)
+def test_the_window_adds_nothing_that_has_a_setting(whole, key: str) -> None:
+    _, laptop, _ = whole
+    # A group that is there twice would lose its first settings.
+    group = key.split(".")[0]
+    keys = [k for k, _ in settings_of(laptop.overlay)]
+    assert keys.count(group) == 1
+    assert [v for k, v in settings_of(laptop.overlay) if k == key] == [WINDOW[key]]
+
+
+def test_the_window_asks_for_no_title(whole) -> None:
+    _, laptop, _ = whole
+    (argv,) = laptop.lines("omp_argv")
+    assert "--no-title" in argv
+
+
+def test_a_shell_variable_does_not_turn_the_notes_on_tool_calls_on(laptop: Laptop) -> None:
+    """omp takes PI_INTENT_TRACING before the setting in local.yml."""
+    assert laptop.sh("--profile", "glimmer").returncode == 0
+    laptop.stub("omp", f'[ "$QWEN4_CHECK" = 1 ] || echo "got=$PI_INTENT_TRACING"\n{laptop.omp_body()}')
+    res = ask_omp(laptop, PI_INTENT_TRACING="1")
+    assert res.returncode == 0, both(res)
+    assert "got=0\n" in res.stdout
+
+
+def ask_omp(laptop: Laptop, **env: str) -> subprocess.CompletedProcess[str]:
+    """omp-qwen4 with a server that only listens."""
+    with socket.create_server(("127.0.0.1", laptop.installed_port)):
+        launcher = str(laptop.home / ".local/bin/omp-qwen4")
+        return laptop.command(launcher, "-p", "hi", **env)
+
+
+def test_the_launcher_says_that_omp_does_not_ask(laptop: Laptop) -> None:
+    assert laptop.sh("--profile", "glimmer").returncode == 0
+    res = ask_omp(laptop)
+    assert res.returncode == 0, both(res)
+    assert res.stderr.count(f"[INFO] {NO_QUESTION}\n") == 1
+
+
+def test_the_readme_names_only_options_that_exist(laptop: Laptop) -> None:
+    text = (REPO / "README.md").read_text()
+    script = SETUP.read_text()
+    flags = set(re.findall(r"setup-qwen4-local\.sh[^`\n]*?(--[a-z-]+)", text))
+    assert flags and all(f"\n      {flag})" in script for flag in flags)
+    for doc, title in re.findall(r"\]\((docs/[a-z-]+\.md)#([a-z0-9-]+)\)", text):
+        heads = re.findall(r"^#+ (.*)$", (REPO / doc).read_text(), re.M)
+        assert title in [re.sub(r"[^a-z0-9 -]", "", h.lower()).replace(" ", "-") for h in heads]
+
+
+def test_the_one_command_brings_the_window_settings(laptop: Laptop) -> None:
+    """An install from before they came: both files are updated with a backup, the start script is not."""
+    assert laptop.sh("--profile", "glimmer").returncode == 0
+    launcher = laptop.home / ".local/bin/omp-qwen4"
+    new = {p: p.read_text() for p in (laptop.omp_dir / "local.yml", launcher)}
+    old = {
+        p: re.sub(r"\n\n# These keep the request.*", "\n", t, flags=re.S)
+        .replace('keep-task.ts" --no-title)', 'keep-task.ts")')
+        for p, t in new.items()
+    }
+    for path, text in old.items():
+        assert text != new[path]
+        path.write_text(text)
+    start = laptop.start.read_text()
+    res = laptop.sh("glimmer", "--skip-agent", script="laptop-setup.sh")
+    assert res.returncode == 0, both(res)
+    assert {p: p.read_text() for p in new} == new and laptop.start.read_text() == start
+    backups = (laptop.home / ".local/state/qwen4-splash/backups").iterdir()
+    assert sorted(p.read_text() for p in backups) == sorted(old.values())
+
+
+def test_the_qwen4_profiles_keep_the_window_of_omp(laptop: Laptop) -> None:
+    res = laptop.sh("--profile", "36gb-tight", "--skip-download")
+    assert res.returncode == 0, both(res)
+    assert not {k for k, _ in settings_of(laptop.overlay)} & set(WINDOW)
+
+
 def test_the_addon_is_shipped_byte_for_byte(whole) -> None:
     _, laptop, _ = whole
     for path in (REPO / "addons/keep-task.ts", laptop.omp_dir / "keep-task.ts"):
@@ -1533,6 +1632,7 @@ def test_an_unsolved_task_is_a_failure(laptop: Laptop) -> None:
     assert res.returncode == 1
     assert cells(res)["result"] == "FAIL: the coding task is not solved"
     assert STOPPED in res.stderr and USE not in res.stderr
+    assert NO_QUESTION not in res.stderr
     res = laptop.check("glimmer", "--skip-agent")
     assert res.returncode == 0 and cells(res)["coding task with omp"] == "-"
 
@@ -1668,6 +1768,10 @@ def test_a_server_with_the_same_model_name_stops_the_install(
 
 STOPPED = "The model server is stopped now."
 USE = "To use the setup: qwen4-splash-start, then omp-qwen4 in your project folder."
+NO_QUESTION = (
+    "omp runs commands and changes files without asking, unless you set tools.approvalMode "
+    "in your own omp settings. Commit your work first."
+)
 
 
 def test_a_test_server_that_does_not_end_is_a_failure(laptop: Laptop) -> None:
@@ -1687,6 +1791,7 @@ def test_a_test_server_that_does_not_end_is_a_failure(laptop: Laptop) -> None:
         assert cells(res)["result"] == f"FAIL: {why}"
         assert f"[ERROR] {why}" in res.stderr
         assert STOPPED not in res.stderr and USE not in res.stderr
+        assert NO_QUESTION not in res.stderr
         assert go_back(res) == []  # not while that server runs
     finally:
         cmd = ["/bin/ps", "-ww", "-o", "command=", "-p", str(pid)]
@@ -1738,7 +1843,10 @@ def test_the_check_says_how_to_go_back(laptop: Laptop) -> None:
     assert not (laptop.state / "calls").exists()
     assert list((laptop.tmp / "tmp").iterdir()) == []
     assert STOPPED in res.stderr and "up to 20 GB of memory" in res.stderr
-    assert USE in res.stderr
+    # How to start it, that omp does not ask, and only then the way back.
+    lines = res.stderr.splitlines()
+    at = lines.index(USE)
+    assert lines[at : at + 4] == [USE, NO_QUESTION, *go_back(res)]
     assert snapshot(folder) == before
     assert res.stdout.endswith("===== END CANDIDATE CHECK (to here) =====\n")
     back = laptop.command("bash", "-c", go_back(res)[1])
@@ -1813,7 +1921,8 @@ def test_no_way_back_without_an_earlier_setup(
         (folder / "qwen4-splash-start.bak.20260102030405.aB3xYz").write_text(head)
     res = laptop.check("glimmer", "--skip-agent")
     assert res.returncode == 0, both(res)
-    assert go_back(res) == [] and STOPPED in res.stderr and USE in res.stderr
+    assert go_back(res) == [] and STOPPED in res.stderr
+    assert f"{USE}\n{NO_QUESTION}\n" in res.stderr
 
 
 def test_the_check_knows_the_other_profiles() -> None:
@@ -2094,6 +2203,8 @@ def test_launcher_and_extension_differ_only_in_the_title_and_the_addon(
         ("MODEL_TITLE", "Qwen4-35B-A3B"),
         ("LAUNCH_EXTRA_FILES", ""),
         ("LAUNCH_EXTRA_ARGS", ""),
+        ("LAUNCH_EXTRA_ENV", ""),
+        ("LAUNCH_NOTE", ""),
     ):
         assert f'\n{name}="{value}"\n' in SETUP.read_text()
         body = body.replace(f"${{{name}}}", value)

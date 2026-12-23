@@ -7,7 +7,7 @@ One-command, 100% local setup for **Qwen4-35B-A3B (MoE)** on Apple Silicon Macs 
   - `--profile 36gb` (few other apps open): `25G` max-memory, `c=1`, `int8` KV cache, `256K` context (`12+ GiB` headroom for macOS/IDE/browser).
   - `--profile 36gb-tight` (default below 46 GB RAM): `20G` max-memory via `--expert-memory auto --expert-file-cache on`, `c=4`, `--verify-rows auto` (leaves `~16.7 GiB` calculated headroom on `36 GB` Macs when Chrome/Docker/Slack stay open).
   - `--profile 48gb`: `34G` max-memory, `c=4`, `16G` SSD `--persistent-cache`, `512K` context (`71.8x` SSD warm restore).
-- **Safe & reversible:** `--dry-run` previews every edit without writing; timestamped backups + `--uninstall` cleanly restores prior state.
+- **Safe & reversible:** `--dry-run` previews every edit without writing; files it replaces are backed up first, and the docs say how to remove it (links below).
 
 ## One-Line Install (Inspect First with `--dry-run`!)
 
@@ -27,10 +27,7 @@ git clone --depth 1 https://github.com/zenmaxxxr/qwen4-mac-local.git ~/qwen4-mac
 git clone --depth 1 https://github.com/zenmaxxxr/qwen4-mac-local.git ~/qwen4-mac-local && bash ~/qwen4-mac-local/scripts/setup-qwen4-local.sh --profile 48gb
 ```
 
-```bash
-# Clean full uninstall / restore backups
-bash ~/qwen4-mac-local/scripts/setup-qwen4-local.sh --uninstall
-```
+**Remove it:** there is no uninstall option; the commands are in the docs. For the Qwen4 profiles (`36gb`, `36gb-tight`, `48gb`): [Uninstall](docs/work-laptop-setup.md#uninstall). For `glimmer` and `thinkingcap`: [Remove it](docs/candidate-setup.md#remove-it). Your backups stay; copy back by hand what you want.
 
 **`omp-qwen4` hangs at `Working...`?** Update: `git -C ~/qwen4-mac-local pull && bash ~/qwen4-mac-local/scripts/setup-qwen4-local.sh --update-profile`. [What went wrong and how to check](docs/work-laptop-setup.md#omp-qwen4-hangs-at-working).
 
