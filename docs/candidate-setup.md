@@ -7,16 +7,6 @@ This installs one of two candidate models with Splash and omp, for a 36 GB Apple
 | `glimmer` | Muse Glimmer 1.5 30B, INT4 Q4_K, with its INT4 draft | 16.24 GiB |
 | `thinkingcap` | ThinkingCap-Qwen4-35B-A3B, RCO Q3_K, with the DFlash2 draft | 36.48 GiB |
 
-## What to expect
-
-We tested both with omp on a 48 GB Mac with the same 20 GiB memory cap, on coding tasks that are graded by hidden tests. A run passes only if every hidden test passes.
-
-- Smaller tasks: both passed every time.
-- Large tasks in a big code base: neither is reliable alone. In the last ten runs each model passed six. On the four hardest tasks `glimmer` passed one and `thinkingcap` two. Over all ten runs `glimmer` missed 13 hidden tests and `thinkingcap` 14, which is no proven gap.
-- Speed on that Mac, reading 110K tokens cold: `glimmer` 543 tokens/s, `thinkingcap` 2,671. Writing: 48 and 121 tokens/s. `glimmer` writes fewer tokens per task, so on the large tasks it took about 1.3 times as long, not five times.
-
-So the default is the better of the two by a small margin. It is not good enough alone for big tasks: read its changes and run your own tests.
-
 ## The one command
 
 ```bash
