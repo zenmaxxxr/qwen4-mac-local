@@ -2,8 +2,8 @@
 """Compare two local model setups on the same small coding tasks, on one Mac, in at most 60 minutes.
 
 Each run gives omp the same made-up tasks with setup a (the baseline) and then with setup b, or the
-other way round: which one goes first changes every day, and so does the order of the tasks. Only a
-task that both finished counts, as one pair. It prints one block of numbers and fixed words to copy.
+other way round: which one goes first changes with every run, and so does the first task. Only a task
+that both tried counts, as one pair. It prints one block of numbers and fixed words to copy.
 
   python3 -I -B scripts/work-ab.py run                      the usual setup against 36gb-tight
   python3 -I -B scripts/work-ab.py run --dry-run            the plan and every check; starts nothing
@@ -32,6 +32,7 @@ import sys
 import tempfile
 import time
 from contextlib import contextmanager, suppress
+from fractions import Fraction
 from pathlib import Path
 from typing import NamedTuple
 
@@ -49,22 +50,27 @@ RESULTS = ".local/state/qwen4-work-ab"
 CONFIG = HERE.parent / "profiles" / "work-ab-variants.json"
 MAX_MINUTES = 60
 MINUTES = {"full": 60, "quick": 25}
-TASK_LIMIT_S = 600  # a task that takes longer is not solved
+LEAST_MINUTES = 20  # below this there is no time for a pair
+# A task that takes longer is not solved. None is started that could not have this long.
+TASK_LIMIT_S, SHORT_TASK_LIMIT_S = 600, 300
+SHORT_RUN = 40  # a run of fewer minutes takes the short limit
 CHECK_LIMIT_S = 20  # for one run of the agent's code by a check
-LEAST_TASK_S = 60  # with less time than this left no task is started
-UNLOAD_S = 60  # kept free at the end, to stop the server
+START_S = 180  # about what loading and warming up a setup takes
+RECOVER_WAIT_S = 120  # for another run that is just ending
+UNLOAD_S = 100  # kept free at the end, for the last checks and to stop the server
 PRIME = "Reply with the single word ready. Use no tool."
 BEGIN, END = "----- qwen4 work-ab v1 -----", "----- end -----"
 SUM_BEGIN = "----- qwen4 work-ab summary v1 -----"
 
 # --- the rule for the daily default ---
 MIN_PAIRS = 60  # no verdict before
+MIN_DAYS = 3  # and not from fewer days
 MAX_NET_LOST = 3  # tasks b may lose more than it wins, to become the default
 SURE_NET_LOST = 7  # from here a stays
-TIME_SHARE = 2 / 3  # b's median time may be at most this part of a's
+TIME_SHARE = Fraction(2, 3)  # b's median time may be at most this part of a's
 
 # --- the setups ---
-# name -> (setup of speed-check.py, its part of the time; a dense model needs about twice as long)
+# name -> (setup of speed-check.py, about how long it needs; a dense model takes about twice as long)
 BASES = {"glimmer": ("glimmer", 2), "thinkingcap": ("thinkingcap", 1), "36gb-tight": ("qwen4", 1)}
 LEVELS = ("low", "high", "xhigh")
 ROLES = ("default", "smol", "tiny", "commit")
@@ -146,6 +152,9 @@ def patch_keys(text: str) -> list[str]:
         data = json.loads(text or "{}")
         return list(data) if isinstance(data, dict) else ["not an object"]
     tops = [x for x in text.splitlines() if x.strip() and x[0] not in " #"]
+    lines = [x for x in text.splitlines() if x.strip() and not x.lstrip().startswith("#")]
+    if lines and not (tops and lines[0] == tops[0]):  # all of it moved to the right is YAML too
+        return ["no key at the left edge"]
     found = [re.match(r"([A-Za-z]\w*):(\s|$)", x) for x in tops]
     return [m[1] if m else "not a plain key" for m in found]
 
@@ -204,18 +213,24 @@ def variants(args: argparse.Namespace) -> dict[str, Variant]:
     return found
 
 
-# --- what is run on which day ---
-def first_side(day: int) -> str:
-    return "ab"[day % 2]
+# --- what is run first ---
+def earlier_runs(a: str, b: str) -> int:
+    """How many results of this comparison are saved."""
+    texts = [p.read_text(errors="replace") for p in result_files()]
+    return sum(f" setup={a} " in t and f"side=b setup={b} " in t for t in texts)
 
 
-def task_order(day: int, subset: str, only: list[str] | None = None) -> list[str]:
-    """All tasks, starting at another one each day; quick takes one of each kind, another one each day."""
+def first_side(count: int) -> str:
+    return "ab"[count % 2]
+
+
+def task_order(count: int, subset: str, only: list[str] | None = None) -> list[str]:
+    """All tasks, from another one in each run; quick takes one of each kind, another one in each run."""
     names = [t.id for t in wt.ALL]
     if subset == "quick":
         kinds = [[t.id for t in wt.ALL if t.kind == k] for k in wt.KINDS]
-        names = [ids[day % len(ids)] for ids in kinds]
-    start = day * 7 % len(names)
+        names = [ids[count % len(ids)] for ids in kinds]
+    start = count * 7 % len(names)
     names = names[start:] + names[:start]
     return [n for n in names if n in only] if only else names
 
@@ -223,6 +238,10 @@ def task_order(day: int, subset: str, only: list[str] | None = None) -> list[str
 # --- folders ---
 def work_root() -> Path:
     return sc.home() / WORK
+
+
+def result_files() -> list[Path]:
+    return sorted((sc.home() / RESULTS).glob("day-*.txt"))
 
 
 def model_folder(setup: str, given: Path | None) -> Path:
@@ -252,6 +271,7 @@ def locked(root: Path):
             fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             raise sc.Refused("another run of this script is going on.") from None
+        recover(root)
         clean(root)
         try:
             yield
@@ -265,10 +285,50 @@ def clean(root: Path) -> None:
         shutil.rmtree(root / name, ignore_errors=True)
 
 
+def left_behind(root: Path) -> dict[int, str]:
+    """pid -> start time of what a killed run of this script left running: omp and our model server.
+    Only a process that this script wrote down itself, and that is still the same one."""
+    found = {}
+    for name in ("omp.json", "server.json"):
+        with suppress(OSError, ValueError, KeyError, TypeError):
+            d = json.loads((root / "run" / name).read_text())
+            pid, start = int(d["pid"]), d["start"]
+            table = sc.processes()
+            if (not table or not start) and sc.exists(pid):
+                raise sc.Refused(f"cannot tell if a process of an earlier run still runs. Look with: ps -p {pid}")
+            if pid in table and table[pid][1] == start:
+                found[pid] = start
+    return found
+
+
+def recover(root: Path) -> None:
+    """Ends what a killed run of this script left behind. Its finished pairs are already saved."""
+    left = left_behind(root)
+    if not left:
+        return
+    sc.say("An earlier run was cut off. Stopping the model server that it left behind.")
+    for pid in list(left):
+        left |= descendants(pid)
+    ours = lambda: [p for p, (_, start) in sc.processes().items() if left.get(p) == start]  # noqa: E731
+    for number, wait in ((signal.SIGTERM, sc.STOP_WAIT_S), (signal.SIGKILL, sc.KILL_WAIT_S)):
+        for pid in ours():
+            with suppress(OSError):
+                os.kill(pid, number)
+        end = time.monotonic() + wait
+        while ours() and time.monotonic() < end:
+            time.sleep(0.2)
+    if pids := [p for p in left if sc.exists(p) and p in ours()]:
+        raise sc.Refused(f"it does not end. Look with: ps -p {','.join(map(str, pids))}")
+
+
+OUTSIDE = ("/usr/bin/open", "/usr/bin/osascript", "/bin/launchctl", "/usr/bin/crontab", "/usr/bin/at")
+
+
 # --- the sandbox of macOS: for omp with all its commands, and for the checks ---
 def sandbox(writable: list[Path], port: int | None) -> list[str]:
     """A command in front of another one. It may write only in `writable`, reach nothing but our own
-    model server, end only its own processes, and not read this repo, which has the hidden checks."""
+    model server, end only its own processes, start no other app, and not read this repo, which has the
+    hidden checks. It does not stop reading elsewhere: what is read can go to our model server only."""
     quoted = lambda p: json.dumps(str(p.resolve()), ensure_ascii=False)  # noqa: E731
     folders = " ".join(f"(subpath {quoted(p)})" for p in writable)
     rules = [
@@ -278,6 +338,9 @@ def sandbox(writable: list[Path], port: int | None) -> list[str]:
         f'(allow network* (remote ip "localhost:{port}"))' if port else "",
         "(deny signal)(allow signal (target same-sandbox))",
         f"(deny file-read* (subpath {quoted(HERE.parent)}))",
+        # An app that macOS starts for it would run outside this sandbox.
+        "(deny lsopen)(deny appleevent-send)",
+        "(deny process-exec* " + " ".join(f'(literal "{p}")' for p in OUTSIDE) + ")",
     ]
     return ["/usr/bin/sandbox-exec", "-p", "".join(rules)]
 
@@ -512,6 +575,8 @@ def ask_omp(server: Server, side: dict, folder: Path, prompt: str, level: str, l
                 cwd=folder, env=env, stdin=subprocess.DEVNULL, stdout=out,
                 stderr=subprocess.DEVNULL, start_new_session=True,
             )  # fmt: skip
+            start = sc.processes().get(job.pid, (0, ""))[1]
+            (server.run_dir / "omp.json").write_text(json.dumps({"pid": job.pid, "start": start}))
         late = server.watch(work, limit + 60)
     finally:
         took = time.monotonic() - t0
@@ -549,67 +614,100 @@ def requests_of(log: Path) -> list[dict]:
 
 
 def run_task(server: Server, side: dict, task: wt.Task, root: Path, limit: float) -> dict:
-    """The agent works in an empty folder with the files of the task; the checks come after it."""
+    """The agent works in an empty folder with the files of the task; the checks come after it.
+    void: omp ended with an error, or the model was never asked. That says nothing about the setup."""
     with tempfile.TemporaryDirectory(prefix="task-", dir=root / "tasks") as tmp:
         folder = Path(tmp)
         for name, text in task.files.items():
             (folder / name).write_text(text)
         res = ask_omp(server, side, folder, task.prompt, side["levels"][task.role], limit)
+        void = not res["late"] and (res["failed"] or not res["requests"])
+        if void:
+            time.sleep(1)  # omp can notice a server that ends before we do
+            server.check()
         checks = [False] * task.checks
-        if not res["late"]:
+        if not res["late"] and not void:
             box = Box(root / "tasks")
             checks = server.watch(lambda: wt.grade(task, folder, box), 600)
             shutil.rmtree(box.root, ignore_errors=True)
-    return {**res, "right": sum(checks), "checks": task.checks, "pass": all(checks)}
+    return {**res, "void": void, "right": sum(checks), "checks": task.checks, "pass": all(checks)}
 
 
-def run_side(side: dict, names: list[str], args: argparse.Namespace, root: Path, end: float) -> None:
-    """As many of these tasks as fit before `end`. One that the end cuts off does not count."""
-    left = lambda: end - time.monotonic()  # noqa: E731
+def lost(task: wt.Task, limit: float) -> dict:
+    """The task in which the server ended by itself: not solved, and no time to be proud of."""
+    more = {"right": 0, "checks": task.checks, "pass": False}
+    return {"wall": limit, "late": False, "void": False, "failed": True, "requests": [], **more}
+
+
+def run_side(
+    side: dict, names: list[str], args: argparse.Namespace, root: Path, end: float, ratio: float | None, keep
+) -> None:
+    """As many of these tasks as fit before `end`; a task that starts can always have its full time.
+    ratio: this side goes first, and the other one needs about this many times as long for a task.
+    keep() is called after each task, so that a hard kill loses no finished pair."""
+    limit = args.task_limit
+
+    def left() -> float:
+        return end - time.monotonic()
+
+    def reserve() -> float:
+        """Seconds that the other side needs for the tasks done so far."""
+        if ratio is None:
+            return 0
+        return START_S + sum(min(limit, d["wall"] * ratio) for d in side["done"].values()) + limit
+
     with loaded(side, args, root, left()) as server:
+        sc.REQUEST_LIMIT_S = max(1, min(300, left()))  # of the warm-up
         sc.warm_up(server, sc.new_row(side["label"]), {})
         # Not measured: afterwards omp's own long prompt is in the cache, as it is all day.
         with tempfile.TemporaryDirectory(prefix="task-", dir=root / "tasks") as tmp:
-            first = ask_omp(server, side, Path(tmp), PRIME, side["levels"]["default"], max(1, min(TASK_LIMIT_S, left())))
-        if left() > LEAST_TASK_S and (first["late"] or not first["requests"]):
-            raise Halt("omp got no answer to its first prompt")
+            first = ask_omp(server, side, Path(tmp), PRIME, side["levels"]["default"], max(1, min(limit, left())))
+        if left() > 0 and (first["late"] or not first["requests"]):
+            raise Halt("omp got no answer to its first prompt", "omp")
         for i, name in enumerate(names, 1):
-            limit = min(TASK_LIMIT_S, left())
-            if limit < LEAST_TASK_S:
+            if left() - reserve() < limit:
                 return
             if not args.skip_power_check and not sc.on_power():
                 raise Halt("not on mains power any more", "power")
-            res = run_task(server, side, wt.TASKS[name], root, limit)
-            if res["late"] and limit < TASK_LIMIT_S:
-                return
+            task = wt.TASKS[name]
+            try:
+                res = run_task(server, side, task, root, limit)
+                if res["void"] and left() - reserve() >= limit:
+                    sc.say(f"{side['label']}: omp ended with an error at {name}; once more")
+                    res = run_task(server, side, task, root, limit)
+            except sc.Ended:
+                side["done"][name] = lost(task, limit)
+                raise
             side["done"][name] = res
-            word = "right" if res["pass"] else "too slow" if res["late"] else "not right"
+            word = "omp failed" if res["void"] else "right" if res["pass"] else "too slow" if res["late"] else "not right"
             sc.say(f"{side['label']}: {i} of {len(names)}, {name}, {res['wall']:.0f} s, {word}")
+            keep()
 
 
-def run_pairs(run: dict, args: argparse.Namespace, root: Path, t0: float) -> None:
-    """The first side gets its part of the time; the other one then does the same tasks."""
+def run_pairs(run: dict, args: argparse.Namespace, root: Path, t0: float, keep=lambda k: None) -> None:
+    """The first side leaves enough time for the other one, which then does the same tasks."""
     sides, order = run["sides"], [run["first"], "ba"["ab".index(run["first"])]]
     end = t0 + 60 * args.minutes - UNLOAD_S
-    parts = {k: BASES[s["variant"].base][1] for k, s in sides.items()}
-    share = parts[order[0]] / sum(parts.values())
+    needs = [BASES[sides[k]["variant"].base][1] for k in order]
     names = run["tasks"]
-    for k, until in zip(order, (t0 + (end - t0) * share, end)):
+    for k, ratio in zip(order, (needs[1] / needs[0], None)):
         if not names:  # no pair can come of it
             return
+        side = sides[k]
         try:
-            run_side(sides[k], names, args, root, until)
+            run_side(side, names, args, root, end, ratio, lambda k=k: keep(k))
+        except sc.Ended as e:  # it counts against this setup; the other one still does the same tasks
+            side["stop"] = "engine"
+            sc.say(f"{side['label']}: {e}. The task it was at counts as not solved.")
         except sc.Stopped as e:
-            if e.word == "other" and time.monotonic() > until - LEAST_TASK_S:
-                sc.say(f"{sides[k]['label']}: the time is over")
-                continue
-            sides[k]["stop"] = e.word if e.word != "other" else "engine"
-            sc.say(f"{sides[k]['label']}: stopped, {e}. The run ends here.")
+            over = e.word == "other" and time.monotonic() >= end
+            side["stop"] = "time" if over else "engine" if e.word == "other" else e.word
+            sc.say(f"{side['label']}: stopped, {'the time is over' if over else e}. The run ends here.")
             return
         except sc.Interrupted:
-            sides[k]["stop"] = "interrupted"
+            side["stop"] = "interrupted"
             raise
-        names = [n for n in names if n in sides[k]["done"]]
+        names = [n for n in names if n in side["done"] and not side["done"][n]["void"]]
 
 
 # --- the block ---
@@ -641,19 +739,37 @@ def numbers_of(results: list[dict]) -> dict:
 
 def pairs_of(run: dict) -> list[str]:
     a, b = (run["sides"][k]["done"] for k in "ab")
-    return [n for n in run["tasks"] if n in a and n in b]
+    return [n for n in run["tasks"] if n in a and n in b and not a[n]["void"] and not b[n]["void"]]
 
 
-def block(run: dict) -> str:
+def voids_of(run: dict) -> list[str]:
+    """Tasks that could have been a loss for b, but nobody knows: omp failed, or b did not solve it and
+    then there was no time for a."""
+    a, b = (run["sides"][k]["done"] for k in "ab")
+    no_partner = [n for n in b if n not in a and not b[n]["pass"]]
+    return [n for n in run["tasks"] if n in no_partner or any(d.get(n, {}).get("void") for d in (a, b))]
+
+
+def cell(d: dict | None) -> str:
+    """One side of one task. The first part is 1 or 0, or - when omp failed or there was no time for it."""
+    if d is None or d["void"]:
+        return "-,-,-,-,-,-,-"
+    n = numbers_of([d])
+    parts = [str(int(d["pass"])), f"{d['right']}/{d['checks']}", num(d["wall"]), num(middle(n["ttft"]), 2)]
+    return ",".join([*parts, num(n["read_tps"]), num(n["write_tps"]), str(n["written"])])
+
+
+def block(run: dict, running: str = "") -> str:
     """Numbers and fixed words only: no path, no name of a person or a Mac, no time of day, no text of
-    a model. summarize reads it back, so a change of its form needs a new version number."""
-    f, pairs = run["facts"], pairs_of(run)
+    a model. summarize reads it back, so a change of its form needs a new version number.
+    running: the side that is still at work; if the script is killed now, this block is what stays."""
+    f, pairs, voids = run["facts"], pairs_of(run), voids_of(run)
     out = [
         BEGIN,
         sc.line(
             day=run["day"], task_set=wt.TASK_SET, chip=f["chip"].replace(" ", "-"), memory_gb=f["memory_gb"],
-            macos=f["macos"], splash=f["engine"], omp=f["omp"], first=run["first"],
-            pairs=len(pairs), minutes=num(run["minutes"], 0),
+            macos=f["macos"], splash=f["engine"], omp=f["omp"], limit_s=run["limit"], first=run["first"],
+            pairs=len(pairs), void=len(voids), minutes=num(run["minutes"], 0),
         ),
     ]  # fmt: skip
     for k, s in run["sides"].items():
@@ -661,9 +777,10 @@ def block(run: dict) -> str:
         n = numbers_of(done)
         out.append(
             sc.line(
-                side=k, setup=s["label"], stop=s["stop"],
+                side=k, setup=s["label"], stop="killed" if k == running else s["stop"],
                 passed=f"{sum(d['pass'] for d in done)}/{len(done)}",
                 checks=f"{sum(d['right'] for d in done)}/{sum(d['checks'] for d in done)}",
+                too_slow=sum(d["late"] for d in done),
                 wall_s=num(middle([d["wall"] for d in done])), wall_sum_s=num(sum(d["wall"] for d in done), 0),
                 ttft_s=num(middle(n["ttft"]), 2), ttft_p95_s=num(p95(n["ttft"]), 2),
                 read_tps=num(n["read_tps"]), write_tps=num(n["write_tps"]), written=n["written"],
@@ -671,106 +788,140 @@ def block(run: dict) -> str:
                 swap_mb=num(s["swap"], 0),
             )
         )  # fmt: skip
-    for name in pairs:
-        cells = {}
-        for k, s in run["sides"].items():
-            d = s["done"][name]
-            n = numbers_of([d])
-            cells[k] = ",".join(
-                [str(int(d["pass"])), f"{d['right']}/{d['checks']}", num(d["wall"]), num(middle(n["ttft"]), 2),
-                 num(n["read_tps"]), num(n["write_tps"]), str(n["written"])]
-            )  # fmt: skip
-        out.append(sc.line(task=name, **cells))
+    for name in (n for n in run["tasks"] if n in pairs or n in voids):
+        out.append(sc.line(task=name, **{k: cell(s["done"].get(name)) for k, s in run["sides"].items()}))
     return "\n".join([*out, "# task cells: passed,checks,wall_s,ttft_s,read_tps,write_tps,written", END])
 
 
 def save(run: dict, text: str) -> None:
-    """One file per run, in our own folder. An older one is never replaced."""
+    """The result file of this run, in our own folder; written again as the run goes on. The file of
+    another run is never replaced."""
     folder = sc.home() / RESULTS
     try:
-        folder.mkdir(parents=True, exist_ok=True, mode=0o700)
-        for i in range(1, 100):
-            with suppress(FileExistsError), open(folder / f"day-{run['day']}-{i}.txt", "x") as f:
-                f.write(text + "\n")
-                sc.say(f"Saved in {sc.shown(folder)} as day-{run['day']}-{i}.txt")
-                return
-    except OSError:
+        if not run.get("file"):
+            folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+            for i in range(1, 1000):
+                with suppress(FileExistsError), open(folder / f"day-{run['day']}-{i}.txt", "x"):
+                    run["file"] = folder / f"day-{run['day']}-{i}.txt"
+                    break
+        part = run["file"].with_suffix(".part")
+        part.write_text(text + "\n")
+        os.replace(part, run["file"])
+    except (OSError, KeyError):
         sc.say("The result file could not be written; copy the block.")
 
 
 # --- summarize ---
+# Results are added up only when all of this is the same.
+SAME = ("task_set", "limit_s", "chip", "memory_gb", "splash", "omp")
+
+
+def read_cell(text: str) -> tuple[int, Fraction] | None:
+    """(passed, seconds); None for a side that omp did not get through."""
+    parts = text.split(",")
+    if len(parts) != 7 or parts[0] not in ("0", "1", "-"):
+        raise ValueError
+    return None if parts[0] == "-" else (int(parts[0]), Fraction(parts[2]))
+
+
 def read_blocks(texts: list[str]) -> list[dict]:
     """The blocks in some texts, each once, also when it was pasted twice."""
     found: dict[str, dict] = {}
+    broken = sc.Refused("a block is not complete or was changed. Copy it again, from its first line to its last.")
     for text in texts:
-        for body in re.findall(rf"^{BEGIN}\n(.*?)^{END}$", text.replace("\r\n", "\n"), re.M | re.S):
+        text = "\n".join(x.rstrip() for x in text.splitlines())
+        bodies = re.findall(rf"^{BEGIN}\n(.*?)^{END}$", text, re.M | re.S)
+        if len(bodies) != text.count(BEGIN) or any(BEGIN in b for b in bodies):
+            raise broken
+        for body in bodies:
             rows = [dict(w.split("=", 1) for w in x.split() if "=" in w) for x in body.splitlines() if x[:1] != "#"]
             try:
                 head, sides = rows[0], {r["side"]: r for r in rows if "side" in r}
-                tasks = [
-                    {"task": r["task"], **{k: (int(r[k].split(",")[0]), float(r[k].split(",")[2])) for k in "ab"}}
-                    for r in rows if "task" in r
-                ]  # fmt: skip
-                key = (head["task_set"], sides["a"]["setup"], sides["b"]["setup"])
-                if len(tasks) != int(head["pairs"]) or any(t[k][0] not in (0, 1) for t in tasks for k in "ab"):
+                tasks = [{"task": r["task"], **{k: read_cell(r[k]) for k in "ab"}} for r in rows if "task" in r]
+                pairs = [t for t in tasks if t["a"] and t["b"]]
+                if (len(pairs), len(tasks) - len(pairs)) != (int(head["pairs"]), int(head["void"])):
                     raise ValueError
-                peaks = {k: 0.0 if sides[k]["peak_gib"] == "-" else float(sides[k]["peak_gib"]) for k in "ab"}
-                swaps = {k: float(sides[k]["swap_mb"]) for k in "ab"}
-                stops = {k: sides[k]["stop"] for k in "ab"}
-                day = int(head["day"])
-            except (KeyError, ValueError, IndexError):
-                raise sc.Refused("a block is not complete or was changed. Copy it again, from BEGIN to end.") from None
-            found[body] = {"day": day, "key": key, "tasks": tasks, "peak": peaks, "swap": swaps, "stop": stops}
+                found[body] = {
+                    "day": int(head["day"]),
+                    "first": head["first"],
+                    "key": (sides["a"]["setup"], sides["b"]["setup"], *(head[k] for k in SAME)),
+                    "tasks": pairs,
+                    "void": len(tasks) - len(pairs),
+                    "too_slow": {k: int(sides[k]["too_slow"]) for k in "ab"},
+                    "peak": {k: 0.0 if sides[k]["peak_gib"] == "-" else float(sides[k]["peak_gib"]) for k in "ab"},
+                    "swap": {k: float(sides[k]["swap_mb"]) for k in "ab"},
+                    "stop": {k: sides[k]["stop"] for k in "ab"},
+                }
+            except (KeyError, ValueError, IndexError, ZeroDivisionError):
+                raise broken from None
     return list(found.values())
 
 
-def verdict(pairs: int, net_lost: int, time_ok: bool, memory_ok: bool) -> str:
-    """The rule. Accuracy comes first: being fast does not make up for lost tasks."""
-    if pairs < MIN_PAIRS or MAX_NET_LOST < net_lost < SURE_NET_LOST:
+def verdict(pairs: int, days: int, net_lost: int, void: int, time_ok: bool, memory_ok: bool) -> str:
+    """The rule. Accuracy comes first: being fast does not make up for lost tasks. Nobody knows how a
+    void pair would have ended, so b can win only if it would also win with all of them lost."""
+    if pairs < MIN_PAIRS or days < MIN_DAYS:
         return "play_on"
-    if net_lost <= MAX_NET_LOST and time_ok and memory_ok:
-        return "make_b_the_default"
-    return "keep_a"
+    if net_lost >= SURE_NET_LOST:
+        return "keep_a"
+    if net_lost + void > MAX_NET_LOST:
+        return "play_on"
+    return "make_b_the_default" if time_ok and memory_ok else "keep_a"
+
+
+def is_about_the_default(a: str, b: str) -> bool:
+    """The rule is for the installed default, as it is, against another model."""
+    return a == cc.cs.DEFAULT_PROFILE and b.split("+")[0] != a
 
 
 def summary(blocks: list[dict]) -> str:
-    """One block for one comparison: same tasks, same two setups."""
+    """One block for one comparison: same tasks, same two setups, same versions, same kind of Mac."""
     tasks = [t for b in blocks for t in b["tasks"]]
     score = lambda rows: [sum((t["a"][0], t["b"][0]) == x for t in rows) for x in ((0, 1), (1, 0), (1, 1), (0, 0))]  # noqa: E731
     won, lost, both, none = score(tasks)
     walls = {k: middle([t[k][1] for t in tasks]) for k in "ab"}
-    share = walls["b"] / walls["a"] if tasks and walls["a"] else None
+    show = {k: None if w is None else float(w) for k, w in walls.items()}
     peak, swap = max(b["peak"]["b"] for b in blocks), max(b["swap"]["b"] for b in blocks)
-    stops = {k: sum(b["stop"][k] in sc.NO_FIT for b in blocks) for k in "ab"}
-    time_ok = share is not None and share <= TIME_SHARE
-    memory_ok = 0 < peak <= sc.MEMORY_LIMIT_GIB and swap <= 0 and not stops["b"]
-    task_set, a, b = blocks[0]["key"]
+    count = lambda k, words: sum(b["stop"][k] in words for b in blocks)  # noqa: E731
+    void, days = sum(b["void"] for b in blocks), len({x["day"] for x in blocks})
+    net_lost = lost - won
+    time_ok = bool(tasks) and walls["b"] <= TIME_SHARE * walls["a"]
+    memory_ok = 0 < peak <= sc.MEMORY_LIMIT_GIB and swap <= 0 and not count("b", sc.NO_FIT)
+    a, b, *same = blocks[0]["key"]
     yes = lambda ok: "yes" if ok else "no"  # noqa: E731
+    firsts = sum(x["first"] == "a" for x in blocks)
     out = [
         SUM_BEGIN,
-        sc.line(a=a, b=b, task_set=task_set, days=len({x["day"] for x in blocks}), runs=len(blocks), pairs=len(tasks)),
-        sc.line(b_won=won, b_lost=lost, both_passed=both, both_failed=none, net_lost=lost - won),
-        sc.line(a_wall_s=num(walls["a"]), b_wall_s=num(walls["b"]), time_share=num(share, 2)),
-        sc.line(b_peak_gib=num(peak, 2), b_swap_mb=num(swap, 0), a_memory_stops=stops["a"], b_memory_stops=stops["b"]),
+        sc.line(a=a, b=b, **dict(zip(SAME, same))),
+        sc.line(days=days, runs=len(blocks), a_first=firsts, b_first=len(blocks) - firsts, pairs=len(tasks), void=void),
+        sc.line(b_won=won, b_lost=lost, both_passed=both, both_failed=none, net_lost=net_lost),
+        sc.line(a_wall_s=num(show["a"]), b_wall_s=num(show["b"]), time_share=num(show["b"] / show["a"] if show["a"] else None, 3)),
+        sc.line(b_peak_gib=num(peak, 2), b_swap_mb=num(swap, 0)),
     ]
+    for k in "ab":
+        slow = sum(x["too_slow"][k] for x in blocks)
+        cells = {"too_slow": slow, "engine_ended": count(k, ["engine"]), "memory_stops": count(k, sc.NO_FIT)}
+        cells["other_stops"] = count(k, ["omp", "power", "time", "killed", "interrupted"])
+        out.append(sc.line(side=k, **cells))
     for kind in wt.KINDS:
         rows = [t for t in tasks if t["task"] in wt.TASKS and wt.TASKS[t["task"]].kind == kind]
         if rows:
             w, l, *_ = score(rows)
             out.append(sc.line(kind=kind, pairs=len(rows), b_won=w, b_lost=l))
-    out += [
-        sc.line(
-            rule_pairs=yes(len(tasks) >= MIN_PAIRS), rule_accuracy=yes(lost - won <= MAX_NET_LOST),
-            rule_time=yes(time_ok), rule_memory=yes(memory_ok),
-        ),
-        sc.line(verdict=verdict(len(tasks), lost - won, time_ok, memory_ok)),
-        END,
-    ]  # fmt: skip
-    return "\n".join(out)
+    word = "compare_only"
+    if is_about_the_default(a, b):
+        word = verdict(len(tasks), days, net_lost, void, time_ok, memory_ok)
+        out.append(
+            sc.line(
+                rule_pairs=yes(len(tasks) >= MIN_PAIRS), rule_days=yes(days >= MIN_DAYS),
+                rule_accuracy=yes(net_lost + void <= MAX_NET_LOST), rule_time=yes(time_ok), rule_memory=yes(memory_ok),
+            )
+        )  # fmt: skip
+    return "\n".join([*out, sc.line(verdict=word), END])
 
 
 def summarize(args: argparse.Namespace) -> int:
-    files = args.files or sorted((sc.home() / RESULTS).glob("day-*.txt"))
+    files = args.files or result_files()
     try:
         blocks = read_blocks([p.read_text(errors="replace") for p in files])
     except OSError:
@@ -809,7 +960,7 @@ def preflight(args: argparse.Namespace, sides: dict, root: Path) -> tuple[dict, 
         base = s["variant"].base
         if missing(s["variant"].setup, s["models"]):
             how = (
-                "name its folder with --qwen4-dir"
+                "name its folder with --qwen4-dir, or see docs/work-ab-tuning.md, Get the files"
                 if base == "36gb-tight"
                 else f"get them with speed-check.py --only {base}, or name the folder with --candidate-dir"
             )
@@ -819,8 +970,11 @@ def preflight(args: argparse.Namespace, sides: dict, root: Path) -> tuple[dict, 
     port = sc.installed()[0]
     if args.port == port:
         bad.append(f"port {port} belongs to the installed server. Choose another one with --port.")
-    if pid := sc.left_over(root):
-        bad.append(f"a model server of an earlier run still runs. Stop it with: kill {pid}")
+    left = False
+    if sc.in_use(root):
+        bad.append("another run of this script is going on.")
+    elif left := bool(left_behind(root)):  # only in a dry run; a real one has stopped it by now
+        sc.say("Note: an earlier run was cut off. The next run stops the model server that it left behind.")
     elif sc.installed_runs(port):
         bad.append("the installed server is running. Stop it first with qwen4-splash-stop")
     elif sc.splash_running():
@@ -834,7 +988,7 @@ def preflight(args: argparse.Namespace, sides: dict, root: Path) -> tuple[dict, 
         bad.append(f"free disk is {free:.1f} GiB; {need} GiB is needed.")
     if sc.swap_and_pressure()[1] != 1:
         bad.append("memory pressure is not normal. Close some apps.")
-    if not bad and (free := sc.free_memory(sc.memory_bytes()) / sc.GIB) < sc.FREE_MEMORY_GIB:
+    if not bad and not left and (free := sc.free_memory(sc.memory_bytes()) / sc.GIB) < sc.FREE_MEMORY_GIB:
         bad.append(f"free memory is {free:.1f} GiB; {sc.FREE_MEMORY_GIB} GiB is needed. Close some apps.")
     return facts, bad
 
@@ -846,12 +1000,31 @@ def disk_need(v: Variant) -> int:
     return sc.spare_gib([v.setup]) + max(0, cache - usual)
 
 
+def recover_now() -> int:
+    """For work-ab-day.sh: only returns 0 when no model server of this script runs any more."""
+    root, end = work_root(), time.monotonic() + RECOVER_WAIT_S
+    while sc.in_use(root):  # a run that is just ending
+        if time.monotonic() > end:
+            raise sc.Refused("another run of this script is going on.")
+        time.sleep(0.5)
+    if (root / "run").exists():
+        with locked(root):
+            pass
+    return 0
+
+
+def remind() -> None:
+    """The installed server is never stopped or started here, but omp-qwen4 needs it."""
+    if (cc.bin_dir() / "qwen4-splash-start").exists() and not sc.installed_runs(sc.installed()[0]):
+        sc.say("Your own model server is off. To start it again: qwen4-splash-start")
+
+
 def show_plan(run: dict, args: argparse.Namespace, root: Path) -> None:
     for k, s in run["sides"].items():
         argv = engine_command(s["variant"], s["models"], root, args.port)
         words = [sc.shown(Path(a)) if a.startswith("/") else a for a in argv]
         print(f"Side {k}: {s['label']}\n  splash {' '.join(words)}")
-    print(f"First today: side {run['first']}. At most {args.minutes} minutes, {len(run['tasks'])} tasks:")
+    print(f"First this time: side {run['first']}. At most {args.minutes} minutes, {len(run['tasks'])} tasks:")
     for name in run["tasks"]:
         t = wt.TASKS[name]
         print(f"  {name:<14} {t.kind:<10} {t.checks} checks, thinking level of the role {t.role}")
@@ -859,7 +1032,10 @@ def show_plan(run: dict, args: argparse.Namespace, root: Path) -> None:
 
 
 def compare(args: argparse.Namespace) -> int:
-    root, day = work_root(), datetime.date.today().toordinal()
+    root = work_root()
+    if not args.dry_run and (root / "run").exists():
+        with locked(root):  # stops and clears what a killed run left behind
+            pass
     given = {"qwen4": args.qwen4_dir}
     sides = {
         k: {
@@ -868,8 +1044,11 @@ def compare(args: argparse.Namespace) -> int:
         }
         for k, v in variants(args).items()
     }  # fmt: skip
-    names = task_order(day, args.subset, args.only)
-    run = {"day": day, "first": first_side(day), "tasks": names, "sides": sides, "minutes": 0}
+    count = earlier_runs(sides["a"]["label"], sides["b"]["label"])
+    run = {
+        "day": datetime.date.today().toordinal(), "first": first_side(count), "sides": sides,
+        "tasks": task_order(count, args.subset, args.only), "minutes": 0, "limit": args.task_limit,
+    }  # fmt: skip
     run["facts"], bad = preflight(args, sides, root)
     if args.dry_run:
         show_plan(run, args, root)
@@ -877,16 +1056,21 @@ def compare(args: argparse.Namespace) -> int:
         sc.say(f"STOP: {line}")
     if bad or args.dry_run:
         return 1 if bad else 0
-    sc.REQUEST_LIMIT_S = 600  # of the warm-up; speed-check.py waits longer, for its long prompts
     with locked(root), sc.awake():
         t0 = time.monotonic()
+
+        def keep(k: str) -> None:
+            run["minutes"] = (time.monotonic() - t0) / 60
+            if pairs_of(run) or voids_of(run):
+                save(run, block(run, running=k))
+
         try:
             for s in sides.values():
                 sc.say(f"{s['label']}: making its omp files")
                 s["levels"] = install_omp_files(s["variant"], s["home"], s["models"])
             (root / "tasks").mkdir()
             sc.say(f"Running, at most {args.minutes} minutes. Leave the lid open. Ctrl-C stops it.")
-            run_pairs(run, args, root, t0)
+            run_pairs(run, args, root, t0, keep)
         finally:
             with sc.SIGNALS.hold():
                 if sc.Engine.active:
@@ -895,6 +1079,7 @@ def compare(args: argparse.Namespace) -> int:
                 if any(s["done"] or s["stop"] != "none" for s in sides.values()):
                     text = block(run)
                     save(run, text)
+                    sc.say(f"Saved in {sc.shown(sc.home() / RESULTS)}")
                     sc.say("Copy the lines from here:")
                     print(text, flush=True)
     if not pairs_of(run):
@@ -926,6 +1111,7 @@ def options() -> argparse.Namespace:
     run.add_argument("--candidate-dir", type=Path, help="folder of speed-check.py with glimmer and thinkingcap")
     run.add_argument("--skip-power-check", action="store_true", help="for a desktop Mac")
     run.add_argument("--other-version", action="store_true", help=f"with a Splash other than {sc.ENGINE_VERSION}")
+    sub.add_parser("recover", help="stop the model server that a killed run left behind")
     add = sub.add_parser("summarize", help="add up the results of several days")
     add.add_argument("files", type=Path, nargs="*", help=f"files with blocks (default: all in ~/{RESULTS})")
     args = ap.parse_args()
@@ -935,8 +1121,9 @@ def options() -> argparse.Namespace:
         if args.only:
             args.subset = "full"
         args.minutes = args.minutes or MINUTES[args.subset]
-        if not 5 <= args.minutes <= MAX_MINUTES:
-            run.error(f"--minutes must be from 5 to {MAX_MINUTES}")
+        if not LEAST_MINUTES <= args.minutes <= MAX_MINUTES:
+            run.error(f"--minutes must be from {LEAST_MINUTES} to {MAX_MINUTES}")
+        args.task_limit = SHORT_TASK_LIMIT_S if args.minutes < SHORT_RUN else TASK_LIMIT_S
         if not 1024 <= args.port <= 65535:
             run.error("--port must be from 1024 to 65535")
     return args
@@ -946,6 +1133,8 @@ def main() -> int:
     args = options()
     sc.SIGNALS.install()
     try:
+        if args.action == "recover":
+            return recover_now()
         return compare(args) if args.action == "run" else summarize(args)
     except (sc.Refused, sc.Stopped) as e:
         sc.say(f"STOP: {e}")
@@ -963,6 +1152,8 @@ def main() -> int:
         sc.SIGNALS.held += 1  # from here a signal no longer cuts anything short
         if sc.Engine.active:
             sc.Engine.active.stop()
+        if args.action == "run" and not args.dry_run:
+            remind()
 
 
 if __name__ == "__main__":

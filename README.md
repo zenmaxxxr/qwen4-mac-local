@@ -41,6 +41,8 @@ Want to measure the reading and writing speed of two candidate models on a 36 GB
 
 Want to install one of those two models with omp on a 36 GB Mac, with other apps open? See [docs/candidate-setup.md](docs/candidate-setup.md).
 
+Want to know which local setup solves your small daily jobs best? `bash ~/qwen4-mac-local/scripts/work-ab-day.sh` compares two on made-up coding tasks in up to an hour, then starts your own model server again. During the test omp cannot write outside its folders or reach the internet, but it can read your files. See [docs/work-ab-tuning.md](docs/work-ab-tuning.md).
+
 ## License
 
 Apache-2.0 — see [LICENSE](LICENSE).

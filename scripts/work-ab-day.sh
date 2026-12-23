@@ -1,0 +1,38 @@
+#!/bin/bash
+# One comparison with one command: stops your own model server, runs work-ab.py, and starts your server
+# again. Also after Ctrl-C, an error, or when work-ab.py was killed. Options go to `work-ab.py run`.
+set -u
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+start="${HOME}/.local/bin/qwen4-splash-start"
+stop="${HOME}/.local/bin/qwen4-splash-stop"
+
+ab() { python3 -I -B "${here}/work-ab.py" "$@"; }
+
+for arg in "$@"; do
+  case "${arg}" in
+    --dry-run | -h | --help)
+      ab run "$@"
+      exit
+      ;;
+  esac
+done
+if [[ ! -x "${start}" || ! -x "${stop}" ]]; then
+  echo "STOP: no installed model server was found. Use this instead: python3 -I -B scripts/work-ab.py run" >&2
+  exit 1
+fi
+
+# First the test server of a killed run has to go: two servers do not fit in memory.
+back() {
+  if ab recover; then
+    echo "Starting your own model server again." >&2
+    "${start}" >&2 || echo "It did not start. Try: qwen4-splash-start" >&2
+  else
+    echo "Your own model server is off. When the test server is gone, run: qwen4-splash-start" >&2
+  fi
+}
+trap back EXIT
+trap : INT # work-ab.py gets Ctrl-C too, and ends by itself
+
+"${stop}" >&2 || exit 1
+ab run "$@"
+exit $?

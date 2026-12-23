@@ -487,7 +487,8 @@ def unit_prompt(module: str) -> str:
         f"Write test_{module}.py with unittest for {module}.py. The module is right as it is; do not change it. "
         "The tests must pass now, and must fail when somebody later breaks any behavior that its docstrings describe: "
         "think of borders, order, ties, errors and rounding. Hidden copies of the module, each with one small bug, "
-        "are run against your tests, and every bug has to be found."
+        "are run against your tests, and every bug has to be found. Test what the functions do; do not look at the "
+        "source of the module in the tests."
     )
 
 

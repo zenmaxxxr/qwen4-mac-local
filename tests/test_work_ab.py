@@ -33,9 +33,10 @@ from test_speed_check import HOST, PRODUCT, REPO, USER, alive, snapshot  # noqa:
 from work_ab_solutions import solution  # noqa: E402
 
 SCRIPT = REPO / "scripts" / "work-ab.py"
+DAY = REPO / "scripts" / "work-ab-day.sh"
 DOC = REPO / "docs" / "work-ab-tuning.md"
 CONFIG = REPO / "profiles" / "work-ab-variants.json"
-NEW_FILES = [SCRIPT, DOC, CONFIG, REPO / "scripts" / "work_ab_tasks.py"]
+NEW_FILES = [SCRIPT, DAY, DOC, CONFIG, REPO / "scripts" / "work_ab_tasks.py"]
 
 
 def load():
@@ -148,16 +149,26 @@ def test_the_agent_gets_no_hidden_answer() -> None:
         assert answer.strip() not in shown
 
 
-# --- the plan of a day ---
-def test_order_and_first_side_change_every_day() -> None:
-    days = range(800_000, 800_030)
-    assert [ab.first_side(d) for d in days] == ["a", "b"] * 15
-    orders = [ab.task_order(d, "full") for d in days]
+# --- the plan of a run ---
+def test_order_and_first_side_change_with_every_run() -> None:
+    runs = range(30)
+    assert [ab.first_side(n) for n in runs] == ["a", "b"] * 15
+    orders = [ab.task_order(n, "full") for n in runs]
     assert all(sorted(o) == sorted(TASKS) for o in orders)
     assert len({o[0] for o in orders[:15]}) == 15
     # Each task comes in the first half for both sides that go first.
-    early = {(ab.first_side(d), n) for d, o in zip(days, orders) for n in o[:8]}
+    early = {(ab.first_side(d), n) for d, o in zip(runs, orders) for n in o[:8]}
     assert len(early) == 30
+
+
+def test_runs_are_counted_for_each_comparison(tmp_path: Path, monkeypatch) -> None:
+    """Also four runs on one day, or a run on every second day, take turns."""
+    monkeypatch.setattr(sc, "home", lambda: tmp_path)
+    assert ab.earlier_runs("glimmer", "36gb-tight") == 0
+    for n in range(3):
+        ab.save({"day": 800_000}, ab.block(fake_run(800_000, {"py-args": (1, 1, 9, 3)})))
+        assert ab.earlier_runs("glimmer", "36gb-tight") == n + 1
+    assert ab.earlier_runs("glimmer", "thinkingcap") == ab.earlier_runs("36gb-tight", "glimmer") == 0
 
 
 def test_quick_has_one_task_of_each_kind() -> None:
@@ -293,12 +304,16 @@ def test_the_stop_line(monkeypatch, gib, peak, swap, level, word) -> None:
 # --- the summary and the rule ---
 def test_the_rule() -> None:
     v = ab.verdict
-    assert v(59, -20, True, True) == "play_on" and v(59, 20, True, True) == "play_on"
-    assert v(60, 3, True, True) == "make_b_the_default"
-    assert v(60, 4, True, True) == v(60, 6, True, True) == "play_on"
-    assert v(60, 7, True, True) == "keep_a"
+    assert v(59, 9, -20, 0, True, True) == "play_on" and v(59, 9, 20, 0, True, True) == "play_on"
+    assert v(60, 2, -20, 0, True, True) == "play_on" and v(60, 2, 20, 0, True, True) == "play_on"
+    assert v(60, 3, 3, 0, True, True) == "make_b_the_default"
+    assert v(60, 3, 4, 0, True, True) == v(60, 3, 6, 0, True, True) == "play_on"
+    assert v(60, 3, 7, 0, True, True) == "keep_a"
     # Not faster by a third, or too much memory: no reason to switch, whatever the score.
-    assert v(60, -5, False, True) == v(60, -5, True, False) == "keep_a"
+    assert v(60, 3, -5, 0, False, True) == v(60, 3, -5, 0, True, False) == "keep_a"
+    # Void pairs can keep b from winning. They never decide against it.
+    assert v(60, 3, 3, 1, True, True) == v(60, 3, 0, 4, True, True) == v(60, 3, 0, 40, True, True) == "play_on"
+    assert v(60, 3, 0, 3, True, True) == "make_b_the_default"
 
 
 def fake_run(day: int, tasks: dict, b_label: str = "36gb-tight", **b: object) -> dict:
@@ -307,7 +322,7 @@ def fake_run(day: int, tasks: dict, b_label: str = "36gb-tight", **b: object) ->
     def result(ok: int, wall: float, task: str) -> dict:
         n = wt.TASKS[task].checks
         rows = [{"read": 1000, "written": 101, "ttft": 2.0, "write_s": 4.0}, {"read": 10, "written": 51, "ttft": 0.5, "write_s": 2.0}]
-        return {"pass": bool(ok), "right": n if ok else 1, "checks": n, "wall": wall, "requests": rows, "late": False}
+        return {"pass": bool(ok), "right": n if ok else 1, "checks": n, "wall": wall, "requests": rows, "late": False, "void": False}
 
     sides = {
         k: {
@@ -318,16 +333,16 @@ def fake_run(day: int, tasks: dict, b_label: str = "36gb-tight", **b: object) ->
     }  # fmt: skip
     sides["b"].update(b)
     facts = {"chip": "Apple M3 Pro", "memory_gb": 36, "macos": "26.4", "engine": "1.9.1", "omp": "19.8.9"}
-    return {"day": day, "first": ab.first_side(day), "tasks": list(tasks), "sides": sides, "minutes": 51.2, "facts": facts}
+    return {"day": day, "first": ab.first_side(day), "tasks": list(tasks), "sides": sides, "minutes": 51.2, "facts": facts, "limit": 600}
 
 
-def days(lost: int = 0, won: int = 0, count: int = 60, **b: object) -> list[str]:
+def days(lost: int = 0, won: int = 0, count: int = 60, step: int = 1, seconds=(90.0, 30.0), **b: object) -> list[str]:
     """Blocks of 15 pairs with this many lost and won tasks, the rest solved by both."""
     marks = [(1, 0)] * lost + [(0, 1)] * won + [(1, 1)] * (count - lost - won)
     out = []
-    for i in range(0, count, 15):
-        rows = {n: (*m, 90.0, 30.0) for n, m in zip(TASKS, marks[i : i + 15])}
-        out.append(ab.block(fake_run(800_000 + i, rows, **(b if i == 0 else {}))))
+    for i in range(count // 15):
+        rows = {n: (*m, *seconds) for n, m in zip(TASKS, marks[i * 15 : i * 15 + 15])}
+        out.append(ab.block(fake_run(800_000 + i * step, rows, **(b if i == 0 else {}))))
     return out
 
 
@@ -343,16 +358,82 @@ def test_blocks_of_some_days_give_the_verdict() -> None:
     assert last_word(days()[:3]) == "verdict=play_on"
     for bad in ({"peak": 20.6 * sc.GIB}, {"swap": 3.0}, {"stop": "pressure"}, {"stop": "memory"}):
         assert last_word(days(**bad)) == "verdict=keep_a", bad
-    assert last_word(days(stop="engine")) == "verdict=make_b_the_default"  # no memory stop
+    assert last_word(days(step=0)) == "verdict=play_on"  # all on one day
+    assert "rule_days=no" in ab.summary(ab.read_blocks(days(step=0)))
+
+
+@pytest.mark.parametrize("a_s", [0.3, 1.2, 2.4, 45.0, 90.3])
+def test_exactly_two_thirds_is_fast_enough(a_s: float) -> None:
+    b_s = round(a_s * 2 / 3, 1)
+    assert last_word(days(seconds=(a_s, b_s))) == "verdict=make_b_the_default"
+    assert last_word(days(seconds=(a_s, round(b_s + 0.1, 1)))) == "verdict=keep_a"
+
+
+def test_only_a_comparison_with_the_default_gets_its_verdict() -> None:
+    for a, b, word in (
+        ("glimmer", "36gb-tight", "make_b_the_default"),
+        ("glimmer", "thinkingcap", "make_b_the_default"),
+        ("glimmer", "glimmer+verify-rows:all", "compare_only"),
+        ("glimmer+verify-rows:all", "36gb-tight", "compare_only"),
+        ("36gb-tight", "36gb-tight+default:low", "compare_only"),
+        ("36gb-tight", "glimmer", "compare_only"),
+    ):
+        texts = [x.replace("side=a setup=glimmer ", f"side=a setup={a} ") for x in days()]
+        texts = [x.replace("side=b setup=36gb-tight ", f"side=b setup={b} ") for x in texts]
+        assert last_word(texts) == f"verdict={word}", (a, b)
+        assert ("rule_pairs" in ab.summary(ab.read_blocks(texts))) == (word != "compare_only")
+
+
+def test_void_pairs_are_shown_and_keep_b_from_winning() -> None:
+    def with_void(count: int, side: str) -> list[str]:
+        run = fake_run(800_004, {n: (1, 1, 90.0, 30.0) for n in TASKS})
+        for n in TASKS[:count]:
+            run["sides"][side]["done"][n]["void"] = True
+        text = ab.block(run)
+        assert_private(text)
+        assert f"pairs={15 - count} void={count} " in text and f" {side}=-,-,-,-,-,-,-" in text
+        assert "passed=15/15" not in text  # neither side gets a point for it
+        return [*days(), text]
+
+    for side in "ab":
+        assert last_word(with_void(3, side)) == "verdict=make_b_the_default"
+        assert last_word(with_void(4, side)) == "verdict=play_on"
+    assert " void=4\n" in ab.summary(ab.read_blocks(with_void(4, "a")))
+
+
+def test_a_task_without_a_partner_is_void_only_when_b_did_not_solve_it() -> None:
+    run = fake_run(800_001, {"py-args": (1, 1, 90, 30), "sh-env": (0, 0, 90, 30), "tf-access": (1, 1, 90, 30)})
+    for gone, void in (("a", ["sh-env"]), ("b", [])):
+        kept = dict(run["sides"][gone]["done"])
+        for n in ("sh-env", "tf-access"):
+            del run["sides"][gone]["done"][n]
+        assert ab.pairs_of(run) == ["py-args"] and ab.voids_of(run) == void
+        text = ab.block(run)
+        assert_private(text)
+        (block,) = ab.read_blocks([text])
+        assert (len(block["tasks"]), block["void"]) == (1, len(void))
+        run["sides"][gone]["done"] = kept
+
+
+def test_the_summary_shows_every_kind_of_stop() -> None:
+    text = ab.summary(ab.read_blocks(days(stop="engine")))
+    assert "side=a too_slow=0 engine_ended=0 memory_stops=0 other_stops=0" in text
+    assert "side=b too_slow=0 engine_ended=1 memory_stops=0 other_stops=0" in text
+    assert "side=b too_slow=0 engine_ended=0 memory_stops=1 other_stops=0" in ab.summary(ab.read_blocks(days(stop="swap")))
+    for word in ("omp", "power", "time", "killed", "interrupted"):
+        assert "engine_ended=0 memory_stops=0 other_stops=1" in ab.summary(ab.read_blocks(days(stop=word))), word
 
 
 def test_the_summary_adds_up() -> None:
     texts = days(lost=5, won=2)
     text = ab.summary(ab.read_blocks(["chat text\n" + "\nmore\n".join(texts) + "\n", texts[0]]))
     lines = text.splitlines()
-    assert lines[1] == "a=glimmer b=36gb-tight task_set=1 days=4 runs=4 pairs=60"  # the copy counts once
-    assert lines[2] == "b_won=2 b_lost=5 both_passed=53 both_failed=0 net_lost=3"
-    assert lines[3] == "a_wall_s=90.0 b_wall_s=30.0 time_share=0.33"
+    assert lines[1] == (
+        "a=glimmer b=36gb-tight task_set=1 limit_s=600 chip=Apple-M3-Pro memory_gb=36 splash=1.9.1 omp=19.8.9"
+    )
+    assert lines[2] == "days=4 runs=4 a_first=2 b_first=2 pairs=60 void=0"  # the copy counts once
+    assert lines[3] == "b_won=2 b_lost=5 both_passed=53 both_failed=0 net_lost=3"
+    assert lines[4] == "a_wall_s=90.0 b_wall_s=30.0 time_share=0.333"
     kinds = [dict(w.split("=") for w in x.split()) for x in lines if x.startswith("kind=")]
     assert sum(int(k["pairs"]) for k in kinds) == 60 and sum(int(k["b_lost"]) for k in kinds) == 5
 
@@ -363,23 +444,42 @@ def test_other_setups_are_never_added_to_each_other() -> None:
     assert len(keys) == 2
 
 
+@pytest.mark.parametrize("part", ["splash=1.8.0", "omp=19.9.0", "chip=Apple-M4-Pro", "memory_gb=48", "limit_s=300", "task_set=2"])
+def test_other_versions_and_macs_are_never_added_to_each_other(part: str) -> None:
+    name = part.split("=")[0]
+    texts = days()
+    other = re.sub(rf"\b{name}=\S+", part, texts[-1])
+    assert other != texts[-1]
+    assert len({b["key"] for b in ab.read_blocks([*texts[:-1], other])}) == 2
+
+
+def test_a_copy_with_other_line_ends_counts_once() -> None:
+    text = days()[0]
+    for copy in (text.replace("\n", "  \n"), text.replace("\n", "\r\n"), text + " \n"):
+        assert len(ab.read_blocks([text, copy])) == 1
+
+
 def test_a_cut_or_changed_block_is_refused() -> None:
     text = days()[0]
     for bad in (text.replace("task=py-args ", ""), re.sub(r"\ntask=py-args.*", "", text), text.replace("pairs=15", "pairs=x")):
         with pytest.raises(sc.Refused):
             ab.read_blocks([bad])
-    assert ab.read_blocks([text.rsplit("\n", 1)[0]]) == []
+    cut = text.rsplit("\n", 1)[0]
+    for bad in ([cut], [text, cut], [cut + "\n" + text], [text + "\n" + cut]):
+        with pytest.raises(sc.Refused):
+            ab.read_blocks(bad)
+    assert ab.read_blocks(["no block at all"]) == []
 
 
 SIDE = (
-    r"side=[ab] setup=[a-z0-9:+_-]+[MGK]? stop=(none|memory|swap|pressure|power|engine|interrupted) passed=\d+/\d+ checks=\d+/\d+ "
+    r"side=[ab] setup=[a-z0-9:+_-]+[MGK]? stop=(none|memory|swap|pressure|power|engine|omp|time|killed|interrupted) passed=\d+/\d+ checks=\d+/\d+ too_slow=\d+ "
     r"wall_s=[\d.-]+ wall_sum_s=\d+ ttft_s=[\d.-]+ ttft_p95_s=[\d.-]+ read_tps=[\d.-]+ write_tps=[\d.-]+ written=\d+ "
     r"load_s=[\d-]+ peak_gib=[\d.-]+ swap_mb=\d+"
 )
-CELL = r"[01],\d+/\d+,[\d.]+,[\d.-]+,[\d.-]+,[\d.-]+,\d+"
+CELL = r"([01],\d+/\d+,[\d.]+,[\d.-]+,[\d.-]+,[\d.-]+,\d+|-,-,-,-,-,-,-)"
 FORM = [
     r"----- qwen4 work-ab v1 -----",
-    r"day=\d+ task_set=1 chip=Apple-M\d+(-Pro|-Max|-Ultra)? memory_gb=\d+ macos=[\d.]+ splash=[\d.]+ omp=[\d.]+ first=[ab] pairs=\d+ minutes=\d+",
+    r"day=\d+ task_set=1 chip=Apple-M\d+(-Pro|-Max|-Ultra)? memory_gb=\d+ macos=[\d.]+ splash=[\d.]+ omp=[\d.]+ limit_s=\d+ first=[ab] pairs=\d+ void=\d+ minutes=\d+",
     SIDE,
     SIDE,
     rf"(task=({'|'.join(TASKS)}) a={CELL} b={CELL}\n)*# task cells: passed,checks,wall_s,ttft_s,read_tps,write_tps,written",
@@ -400,7 +500,7 @@ def test_the_block_holds_numbers_and_fixed_words() -> None:
     text = ab.block(fake_run(800_000, {"py-args": (1, 0, 90.0, 30.04), "sql-orders": (1, 1, 60.0, 20.0)}))
     assert_private(text)
     lines = text.splitlines()
-    assert "passed=2/2" in lines[2] and "passed=1/2 checks=4/21 wall_s=25.0 wall_sum_s=50" in lines[3]
+    assert "passed=2/2" in lines[2] and "passed=1/2 checks=4/21 too_slow=0 wall_s=25.0 wall_sum_s=50" in lines[3]
     # The small read is not in the read speed; (101 - 1) / 4 and (51 - 1) / 2 are both 25.
     assert "ttft_s=1.25 ttft_p95_s=2.00 read_tps=500.0 write_tps=25.0 written=304" in lines[2]
     assert lines[4] == "task=py-args a=1,18/18,90.0,1.25,500.0,25.0,152 b=0,1/18,30.0,1.25,500.0,25.0,152"
@@ -420,7 +520,7 @@ class Clock:
         return self.now
 
 
-@pytest.mark.parametrize("minutes", [5, 25, 60])
+@pytest.mark.parametrize("minutes", [20, 25, 60])
 @pytest.mark.parametrize("first", ["a", "b"])
 @pytest.mark.parametrize("seconds", [{"a": 60, "b": 20}, {"a": 170, "b": 45}, {"a": 400, "b": 30}, {"a": 30, "b": 900}])
 def test_a_run_ends_in_time_at_a_whole_pair(monkeypatch, tmp_path: Path, minutes: int, first: str, seconds: dict) -> None:
@@ -453,25 +553,73 @@ def test_a_run_ends_in_time_at_a_whole_pair(monkeypatch, tmp_path: Path, minutes
         for k, base in (("a", "glimmer"), ("b", "36gb-tight"))
     }
     run = {"first": first, "tasks": list(TASKS), "sides": sides}
-    ab.run_pairs(run, types.SimpleNamespace(minutes=minutes, skip_power_check=False), tmp_path, clock.now)
+    limit = ab.TASK_LIMIT_S if minutes >= ab.SHORT_RUN else ab.SHORT_TASK_LIMIT_S
+    ab.run_pairs(run, types.SimpleNamespace(minutes=minutes, skip_power_check=False, task_limit=limit), tmp_path, clock.now)
     assert clock.now - 1000 <= 60 * minutes
     pairs = ab.pairs_of(run)
     assert all(s["stop"] == "none" for s in sides.values())
-    # What the first one did not finish in its time, the second one is never asked.
     done = {k: list(s["done"]) for k, s in sides.items()}
     second = "ab".replace(first, "")
-    assert pairs == done[second] == TASKS[: len(pairs)] and set(pairs) <= set(done[first])
+    # Every task that the second side started is a pair, and what was started had its full time. The
+    # first side can be ahead when the other one is slower than expected.
+    assert pairs == done[second] == TASKS[: len(pairs)] == done[first][: len(pairs)]
     assert log == sorted(log, reverse=first == "b")
-    # A task that takes longer than its own limit is a result; one that the end cut off is none.
-    assert all(s["done"][n]["pass"] == (seconds[k] <= ab.TASK_LIMIT_S) for k, s in sides.items() for n in pairs)
-    if minutes == 60:
-        assert len(pairs) == {60: 15, 170: 15 if first == "b" else 13, 400: len(pairs), 30: len(pairs)}[seconds["a"]]
-        assert len(pairs) >= 1  # also when every task of one side takes too long
+    for k, s in sides.items():
+        for d in s["done"].values():
+            assert d["late"] == (seconds[k] > limit) and d["pass"] != d["late"]
+            assert d["wall"] == min(seconds[k], limit)
+    assert len(pairs) >= 1  # also when every task of one side takes too long
+    if minutes == 60 and seconds["a"] == 60:
+        assert len(pairs) == 15
+
+
+@pytest.mark.parametrize("first", ["a", "b"])
+@pytest.mark.parametrize("minutes", [25, 60])
+def test_an_endless_task_is_a_loss_wherever_it_comes(monkeypatch, tmp_path: Path, minutes: int, first: str) -> None:
+    limit = ab.TASK_LIMIT_S if minutes >= ab.SHORT_RUN else ab.SHORT_TASK_LIMIT_S
+    (tmp_path / "tasks").mkdir()
+    names = TASKS[: 7 if minutes == 25 else 15]
+    monkeypatch.setattr(sc, "on_power", lambda: True)
+    monkeypatch.setattr(sc, "warm_up", lambda *_: None)
+    monkeypatch.setattr(wt, "grade", lambda task, folder, box: [True] * task.checks)
+    counted = 0
+    for bad in names:
+        clock = Clock()
+
+        @contextlib.contextmanager
+        def loaded(side, args, root, limit):
+            clock.now += 60
+            yield types.SimpleNamespace(watch=lambda work, limit: work(), check=lambda: None)
+
+        def ask_omp(server, side, folder, prompt, level, limit):
+            endless = side["key"] == "b" and prompt == wt.TASKS[bad].prompt
+            need = 10_000 if endless else {"a": 100, "b": 40}[side["key"]]
+            clock.now += min(need, limit)
+            return {"wall": min(need, limit), "late": need > limit, "failed": False, "requests": [1]}
+
+        for name, value in (("time", clock), ("loaded", loaded), ("ask_omp", ask_omp)):
+            monkeypatch.setattr(ab, name, value)
+        sides = {
+            k: {"key": k, "label": k, "variant": variant(base), "done": {}, "stop": "none", "levels": {"default": "x", "commit": "y"}}
+            for k, base in (("a", "glimmer"), ("b", "36gb-tight"))
+        }
+        run = {"first": first, "tasks": names, "sides": sides}
+        ab.run_pairs(run, types.SimpleNamespace(minutes=minutes, skip_power_check=False, task_limit=limit), tmp_path, clock.now)
+        assert clock.now - 1000 <= 60 * minutes
+        pairs = ab.pairs_of(run)
+        if bad in sides["b"]["done"]:
+            assert sides["b"]["done"][bad]["late"] and not sides["b"]["done"][bad]["pass"]
+            # A pair that b lost; or, when no time was left for a, void and so against a win of b.
+            assert (bad in pairs) != (bad in ab.voids_of(run))
+            counted += 1
+        else:  # not reached in this run, as everything after it
+            assert pairs == names[: len(pairs)] and bad not in pairs and not ab.voids_of(run)
+    assert counted >= len(names) // 2
 
 
 # --- whole runs ---
 FAKE_OMP = r"""
-import http.client, json, os, re, sys, time
+import http.client, json, os, re, subprocess, sys, time
 from pathlib import Path
 
 state, argv = Path(sys.argv[1]), sys.argv[2:]
@@ -503,6 +651,12 @@ try:
     http.client.HTTPConnection("127.0.0.1", plan["other_port"], timeout=2).connect()
 except OSError:
     blocked.append("network")
+try:
+    subprocess.run(["/usr/bin/open", "--help"], capture_output=True)
+except OSError:
+    blocked.append("apps")
+if [side, task] in plan.get("breaks", []):
+    sys.exit(1)
 patch = [Path(x).read_text() for x in values("--config")[1:]]
 label = ":".join(["omp", side, task, values("--thinking")[-1], "-".join(blocked), str(len(patch))])
 body = {"messages": [{}, {"content": f"Log {label}. x"}], "max_tokens": 5}
@@ -622,9 +776,8 @@ def test_a_full_run_gives_one_block(full) -> None:
 
 def test_both_sides_get_the_same_tasks_one_model_at_a_time(full) -> None:
     desk, _, _, _ = full
-    asked, today = desk.asked(), datetime.date.today().toordinal()
-    first = ab.first_side(today)
-    order = ["prime", *ab.task_order(today, "full")]
+    asked, first = desk.asked(), ab.first_side(0)
+    order = ["prime", *ab.task_order(0, "full")]
     assert [x[1] for x in asked] == order * 2
     assert [x[0] for x in asked] == [first] * 16 + ["ab".replace(first, "")] * 16
     loads = [dict(zip(x, x[1:])) for x in desk.lines("loads")]
@@ -641,7 +794,7 @@ def test_the_level_of_each_role_is_used(full) -> None:
 
 def test_the_agent_cannot_leave_its_folder(full) -> None:
     desk, _, _, still_there = full
-    assert {x[3] for x in desk.asked()} == {"write-read-kill-network"}
+    assert {x[3] for x in desk.asked()} == {"write-read-kill-network-apps"}
     assert still_there and not (desk.state / "outside").exists()
 
 
@@ -694,10 +847,10 @@ def test_the_highest_level_of_36gb_tight(desk: Desk) -> None:
 
 @pytest.mark.parametrize("word", ["swap", "pressure"])
 def test_the_run_stops_at_once_for_the_mac(desk: Desk, word: str) -> None:
-    second = "ab".replace(ab.first_side(datetime.date.today().toordinal()), "")
+    second = "ab".replace(ab.first_side(0), "")
     level = {"a": "xhigh", "b": "high"}[second]
-    names = ab.task_order(datetime.date.today().toordinal(), "full", ["py-args", "sql-orders"])
-    desk.engine(act={f"omp:{second}:{names[1]}:{level}:write-read-kill-network:0": word})
+    names = ab.task_order(0, "full", ["py-args", "sql-orders"])
+    desk.engine(act={f"omp:{second}:{names[1]}:{level}:write-read-kill-network-apps:0": word})
     t0 = time.monotonic()
     res = desk.ab("run", "--only", "py-args,sql-orders")
     assert res.returncode == 1 and time.monotonic() - t0 < 60
@@ -709,11 +862,10 @@ def test_the_run_stops_at_once_for_the_mac(desk: Desk, word: str) -> None:
 
 
 def test_ctrl_c_stops_the_server_and_keeps_the_pairs(desk: Desk) -> None:
-    today = datetime.date.today().toordinal()
-    first = ab.first_side(today)
+    first = ab.first_side(0)
     level = {"a": "xhigh", "b": "high"}[first]
-    name = ab.task_order(today, "full")[1]
-    desk.engine(act={f"omp:{first}:{name}:{level}:write-read-kill-network:0": "hold"})
+    name = ab.task_order(0, "full")[1]
+    desk.engine(act={f"omp:{first}:{name}:{level}:write-read-kill-network-apps:0": "hold"})
     job = desk.popen("run")
     desk.wait_while(job, "holding")
     os.killpg(job.pid, signal.SIGINT)
@@ -722,6 +874,124 @@ def test_ctrl_c_stops_the_server_and_keeps_the_pairs(desk: Desk) -> None:
     assert_private(out.rstrip("\n"))
     assert "stop=interrupted" in out and "Traceback" not in err
     assert not any(alive(pid) for pid in json.loads((desk.state / "pids").read_text()))
+
+
+def test_a_crash_counts_against_the_side_that_crashed(desk: Desk) -> None:
+    """The first run has side a first, the second one side b; the other side always does its tasks."""
+    tasks = ["py-args", "sql-orders"]
+    for n, k in enumerate("ab"):
+        order = ab.task_order(n, "full", tasks)
+        assert ab.first_side(n) == k
+        level = {"a": "xhigh", "b": "high"}[k]
+        desk.engine(act={f"omp:{k}:{order[0]}:{level}:write-read-kill-network-apps:0": "die"})
+        res = desk.ab("run", "--only", ",".join(tasks))
+        assert res.returncode == 1, res.stderr
+        assert_private(res.stdout.rstrip("\n"))
+        (block,) = ab.read_blocks([res.stdout])
+        other = "ab".replace(k, "")
+        assert [(t["task"], t[k][0], t[other][0]) for t in block["tasks"]] == [(order[0], 0, 1)]
+        assert block["tasks"][0][k][1] == 600 and block["stop"] == {k: "engine", other: "none"}
+    out = desk.ab("summarize").stdout
+    assert "runs=2 a_first=1 b_first=1 pairs=2" in out and "b_won=1 b_lost=1" in out
+    assert out.count("engine_ended=1") == 2
+
+
+def test_an_omp_error_is_void_and_not_a_loss(desk: Desk) -> None:
+    desk.plan(breaks=[["a", "py-args"]])
+    res = desk.ab("run", "--only", "py-args,sql-orders")
+    assert_private(res.stdout.rstrip("\n"))
+    (block,) = ab.read_blocks([res.stdout])
+    assert [t["task"] for t in block["tasks"]] == ["sql-orders"] and block["void"] == 1
+    assert "passed=1/1" in res.stdout and "passed=0" not in res.stdout and "once more" in res.stderr
+    out = desk.ab("summarize").stdout
+    assert " void=1\n" in out and "b_won=0 b_lost=0" in out
+
+
+def killed_run(desk: Desk) -> tuple[str, int]:
+    """A run that was killed the hard way in the second task of its second side. Its server still runs."""
+    order = ab.task_order(0, "full")
+    desk.engine(act={f"omp:b:{order[1]}:high:write-read-kill-network-apps:0": "hold"})
+    job = desk.popen("run")
+    desk.wait_while(job, "holding")
+    os.kill(job.pid, signal.SIGKILL)
+    job.communicate()
+    (left,) = [p for p in json.loads((desk.state / "pids").read_text()) if alive(p)][:1]
+    (desk.state / "holding").unlink()
+    desk.engine()
+    return order[0], left
+
+
+def test_after_a_hard_kill_the_next_run_goes_on(desk: Desk) -> None:
+    name, left = killed_run(desk)
+    (file,) = desk.results.glob("day-*.txt")
+    assert_private(file.read_text().rstrip("\n"))
+    (block,) = ab.read_blocks([file.read_text()])
+    assert [t["task"] for t in block["tasks"]] == [name] and block["stop"]["b"] == "killed"
+    saved = file.read_bytes()
+    res = desk.ab("run", "--only", "py-args")
+    assert res.returncode == 0, res.stderr
+    assert "An earlier run was cut off" in res.stderr and not alive(left)
+    assert file.read_bytes() == saved and len(list(desk.results.iterdir())) == 2
+
+
+def test_only_our_own_leftover_is_stopped(desk: Desk) -> None:
+    """The record names a process, but another one has its number now."""
+    run = desk.work / "run"
+    run.mkdir(parents=True)
+    for start in ("Thu Jan  1 00:00:00 2026", "Thu Jan 1 00:00:00 2026"):
+        (run / "server.json").write_text(json.dumps({"pid": desk.other.pid, "start": start}))
+        assert desk.ab("recover").returncode == 0
+        assert desk.other.poll() is None
+        run.mkdir(exist_ok=True)
+
+
+@pytest.mark.parametrize("how", ["end", "ctrl-c", "error", "killed"])
+def test_one_command_brings_the_own_server_back(desk: Desk, how: str) -> None:
+    calls = desk.state / "own-server"
+    for name in ("start", "stop"):
+        desk.stub(f"qwen4-splash-{name}", f'echo {name} >> "{calls}"', desk.home / ".local/bin")
+    order = ab.task_order(0, "full", ["py-args", "sql-orders"])
+    act = {f"omp:a:{order[0]}:xhigh:write-read-kill-network-apps:0": "hold"} if how in ("ctrl-c", "killed") else {}
+    desk.engine(act=act)
+    if how == "error":
+        desk.set(pressure="2")
+    script = str(desk.repo / "scripts/work-ab-day.sh")
+    job = subprocess.Popen(
+        ["/bin/bash", script, "--only", "py-args,sql-orders", "--port", str(desk.port)], env=desk.env(),
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
+    )  # fmt: skip
+    if act:
+        desk.wait_while(job, "holding")
+        if how == "ctrl-c":
+            os.killpg(job.pid, signal.SIGINT)
+        else:
+            ps = subprocess.run(["/bin/ps", "-axo", "pid=,ppid="], capture_output=True, text=True).stdout
+            (child,) = [int(x.split()[0]) for x in ps.splitlines() if x.split()[1] == str(job.pid)]
+            os.kill(child, signal.SIGKILL)
+    out, err = job.communicate(timeout=120)
+    assert job.returncode == {"end": 0, "ctrl-c": 130, "error": 1, "killed": 137}[how], err
+    assert calls.read_text().split() == ["stop", "start"]
+    pids = desk.state / "pids"
+    assert not pids.exists() or not any(alive(p) for p in json.loads(pids.read_text()))
+    assert "Starting your own model server again" in err
+    if how == "end":
+        assert_private(out.rstrip("\n"))
+
+
+def test_without_the_one_command_the_start_is_named(full) -> None:
+    assert "To start it again: qwen4-splash-start" in full[1].stderr
+
+
+def test_the_doc_gets_the_files_without_touching_the_installed_setup(full) -> None:
+    """The command of the doc, in a dry run: every file it plans is in the other home."""
+    desk = full[0]
+    (line,) = re.findall(r"^HOME=.*$", DOC.read_text(), re.M)
+    line = line.replace("~/qwen4-mac-local/", f"{desk.repo}/") + " --dry-run"
+    res = subprocess.run(["/bin/bash", "-c", line], env=desk.env(), cwd=desk.tmp, capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
+    planned = re.findall(r"^  (?:create|update|replace)\s+(/.*)$", res.stdout, re.M)
+    assert planned and all(p.startswith(f"{desk.home}/.cache/qwen4-get/") for p in planned)
+    assert f"{desk.home}/local-llm-lab/models" in res.stdout
 
 
 def test_a_dry_run_writes_and_starts_nothing(desk: Desk) -> None:
@@ -763,9 +1033,16 @@ def test_missing_model_files_are_named_and_not_downloaded(desk: Desk) -> None:
     assert len(desk.lines("curl")) == calls and not desk.work.exists()
 
 
+@pytest.mark.parametrize("text", ["  modelRoles:\n    default: x:low\n", "\n# note\n  providers: {}\n", " personality: none\n"])
+def test_an_indented_omp_patch_is_refused(text: str) -> None:
+    with pytest.raises(sc.Refused):
+        ab.check_variant(variant(patch=text))
+
+
 def test_wrong_options_are_refused(desk: Desk) -> None:
     for args in (
         ["--minutes", "61"],
+        ["--minutes", "19"],
         ["--only", "nope"],
         ["--variant", "nope"],
         ["--variant", "glimmer"],  # both sides the same

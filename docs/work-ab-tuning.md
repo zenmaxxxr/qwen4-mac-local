@@ -5,36 +5,57 @@
 ```
  one run, at most 60 minutes                              several days
 +-----------------------------+                         +--------------------+
-| today's first setup         |   same tasks,           | day 1  a then b    |
-|   load, warm up, tasks 1..n | --------------+         | day 2  b then a    |
-| stop its server             |               |         | day 3  a then b    |
+| this run's first setup      |   same tasks,           | run 1  a then b    |
+|   load, warm up, tasks 1..n | --------------+         | run 2  b then a    |
+| stop its server             |               |         | run 3  a then b    |
 +-----------------------------+               v         | ...                |
 | the other setup             |   pairs: tasks that     +--------------------+
-|   load, warm up, tasks 1..n |   both finished  -----> summarize -> verdict
+|   load, warm up, tasks 1..n |   both tried  -------> summarize -> verdict
 +-----------------------------+
 ```
 
 ## Run it
 
-You need Splash 1.9.1, omp, the model files of both setups, 21 GiB of free memory and mains power. Nothing is downloaded. Stop the installed server first (`qwen4-splash-stop`).
+You need Splash 1.9.1, omp, the model files of both setups, 21 GiB of free memory and mains power. Nothing is downloaded.
+
+One command does a whole run. It stops your own model server, compares, and starts your server again, also after Ctrl-C or an error:
 
 ```bash
-python3 -I -B ~/qwen4-mac-local/scripts/work-ab.py run --dry-run
-python3 -I -B ~/qwen4-mac-local/scripts/work-ab.py run
-python3 -I -B ~/qwen4-mac-local/scripts/work-ab.py run --subset quick
+bash ~/qwen4-mac-local/scripts/work-ab-day.sh
 ```
 
-The first line only checks and shows the plan. The second takes up to 60 minutes, the third up to 25 with one task of each kind. Then add up all days so far:
+It takes up to 60 minutes. With `--subset quick` it takes up to 25, with one task of each kind. Do this on some days, then add up all runs so far:
 
 ```bash
 python3 -I -B ~/qwen4-mac-local/scripts/work-ab.py summarize
 ```
 
-It reads the files that each run saves in `~/.local/state/qwen4-work-ab`. You can also name files with blocks that you copied; the same block counts once.
+To see the plan and all checks first, or to stop and start your server yourself (`qwen4-splash-stop`, `qwen4-splash-start`):
+
+```bash
+python3 -I -B ~/qwen4-mac-local/scripts/work-ab.py run --dry-run
+python3 -I -B ~/qwen4-mac-local/scripts/work-ab.py run
+```
+
+`work-ab.py` itself never stops or starts your own server. All options of `work-ab.py run` also work with `work-ab-day.sh`.
+
+If a run is killed or the Mac restarts, the pairs that were finished are already saved. The next run first stops the test server that was left behind, if there is one.
+
+It reads the files that each run saves in `~/.local/state/qwen4-work-ab`. You can also name files with blocks that you copied; the same block counts once. Only results with the same two setups, task limit, versions of Splash and omp, chip and memory are added up; so do not mix full and quick runs.
 
 Side a is the baseline (`--baseline`; without it, the setup that the installer takes when you name none). Side b is the one you try (`--variant`; without it, `36gb-tight`).
 
 Both take `glimmer`, `thinkingcap`, `36gb-tight` or a name from [`profiles/work-ab-variants.json`](../profiles/work-ab-variants.json). For variants of your own, copy that file and give it with `--config`. For one try, change side b on the command line: `--extra-splash-flag=--FLAG=VALUE`, `--thinking-budget N`, `--role-level ROLE=LEVEL`, `--omp-overlay-patch FILE`.
+
+### Get the files
+
+`glimmer` and `thinkingcap`: `speed-check.py --only NAME` downloads and checks them.
+
+`36gb-tight`, when another setup is installed and should stay: this downloads and checks the Qwen4 files, and writes the start scripts of that setup into a folder that nothing uses. Your installed setup does not change.
+
+```bash
+HOME=~/.cache/qwen4-get bash ~/qwen4-mac-local/scripts/setup-qwen4-local.sh --profile 36gb-tight --model-dir ~/local-llm-lab/models
+```
 
 ## What it does, and what it does not
 
@@ -42,28 +63,32 @@ Both take `glimmer`, `thinkingcap`, `36gb-tight` or a name from [`profiles/work-
 |---|---|
 | Tasks | 15, all invented: Python 3, Bash 2, unit tests 2, Terraform plans 2, logs 2, SQL 2, a bug to explain and a commit message |
 | Checks | Hidden, and outside the folder omp works in. Code is run, tests must find planted bugs, answers are compared. A task counts only when every check passes |
-| Fair pairs | The same tasks for both. Which setup goes first changes every day, and so does the first task |
-| Time | The run ends by itself within 60 minutes. A task without its partner does not count. A task over 10 minutes is not solved |
+| Fair pairs | The same tasks for both. Which setup goes first changes with every run, and so does the first task |
+| Time | The run ends by itself within 60 minutes. A task over 10 minutes is not solved (5 in a run under 40 minutes). A task starts only when it can have all of that time, so no slow task is dropped |
+| Failures | When the model server ends by itself, the task it was at is not solved. When omp ends with an error, the task is tried once more; then the pair is `void`: it counts for nobody, and it can keep b from winning. A task that b did not solve and a had no time for is `void` too. The summary shows all of these |
 | Stop line | It looks every second. Over 20.5 GiB of engine memory, 50 MB more swap, or memory pressure that is not normal ends the whole run at once |
-| Your setup | Not touched. It has its own port, its own work folder (deleted afterwards) and its own result files. It stops only the server it started, and does not start beside another one |
-| omp in the test | Runs in the sandbox of macOS: it can write only in its task folder, and reach only this model server. It cannot read this repo or end other programs |
+| Your setup | `work-ab.py` does not touch it; `work-ab-day.sh` only stops and starts your server. The test has its own port, its own work folder (deleted afterwards) and its own result files. It stops only a server that it started, and does not start beside another one |
+| omp in the test | Runs in the sandbox of macOS. It can write only in its task folder and its own settings folder, and reach only this model server. It cannot read this repo, end other programs, or open apps with `open`, `osascript` or `launchctl` |
+| What the sandbox does not stop | It allows what it does not forbid. omp and the model can read the other files that you can read, in your home folder too. What they read can go only to the local model server. Asking macOS for something in a way not named here is not ruled out |
 | The block | Numbers and fixed words. No path, no name, no time of day, no text of a prompt or a model |
 
 It tests short single tasks. It says nothing about long sessions or big changes across many files.
 
 ## The rule for the daily default
 
-Accuracy comes first. Being faster never makes up for lost tasks.
+Accuracy comes first. Being faster never makes up for lost tasks. The rule is only for side a as it is without `--baseline`, against another model. Every other comparison ends with `compare_only`: read its numbers.
 
 | Pairs | Tasks b lost minus tasks b won | Time and memory | Verdict |
 |---|---|---|---|
-| under 60 | any | any | `play_on`: no verdict yet |
+| under 60, or from fewer than 3 days | any | any | `play_on`: no verdict yet |
 | 60 or more | 3 or less | b's median time is at most two thirds of a's, and its memory stayed within 20.5 GiB without more swap | `make_b_the_default` |
 | 60 or more | 3 or less | one of these is not so | `keep_a` |
 | 60 or more | 4 to 6 | any | `play_on` |
 | 60 or more | 7 or more | any | `keep_a` |
 
-60 pairs are about 4 or 5 days. Do not stop early because a day looks good: with few pairs, luck decides. The summary also shows wins and losses for each kind of task. Read them before you switch: losses that are all in SQL or Terraform matter more than the sum says.
+A `void` pair is not one of the 60. For the lines with 3 or less, each one counts as if b had lost it; more than 3 that way means `play_on`. It never counts towards `keep_a`.
+
+60 pairs are 4 full runs or more: a slow task leaves less time for others. Do not stop early because a day looks good: with few pairs, luck decides. The summary also shows wins and losses for each kind of task. Read them before you switch: losses that are all in SQL or Terraform matter more than the sum says.
 
 Whatever the verdict, the other setup stays useful: keep it installed as files and load it for the jobs it is better at.
 
